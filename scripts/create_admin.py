@@ -25,7 +25,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from pydantic import ValidationError  # noqa: E402
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import func, select  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
 from app.core.security import hash_password  # noqa: E402
@@ -48,15 +48,19 @@ def create_admin_user(
     phone: str,
 ) -> User:
     normalized_email = email.strip().lower()
-    existing = db.scalar(select(User).where(User.email == normalized_email))
+    existing = db.scalar(select(User).where(func.lower(func.btrim(User.email)) == normalized_email))
     if existing is not None:
         raise ValueError(f"User with email '{normalized_email}' already exists.")
+
+    document = RegisterRequest(name=name, email=email, password=password, cpf_cnpj=cpf_cnpj, phone=phone).cpf_cnpj
+    if db.scalar(select(User.id).where(func.regexp_replace(User.cpf_cnpj, '[^0-9]', '', 'g') == document)):
+        raise ValueError("CPF ou CNPJ já cadastrado.")
 
     admin = User(
         name=name.strip(),
         email=normalized_email,
         password_hash=hash_password(password),
-        cpf_cnpj=cpf_cnpj.strip(),
+        cpf_cnpj=document,
         phone=phone.strip(),
         role=UserRole.ADMIN,
     )

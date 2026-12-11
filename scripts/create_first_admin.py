@@ -3,7 +3,7 @@
 from getpass import getpass
 
 from pydantic import ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.security import hash_password
@@ -36,8 +36,10 @@ def main() -> None:
             db.execute(text("SELECT pg_advisory_xact_lock(782193451)"))
             if db.scalar(select(User.id).where(User.role == UserRole.ADMIN).limit(1)):
                 raise SystemExit("Já existe um administrador; nenhuma conta foi criada.")
-            if db.scalar(select(User.id).where(User.email == str(payload.email).lower())):
+            if db.scalar(select(User.id).where(func.lower(func.btrim(User.email)) == str(payload.email).lower())):
                 raise SystemExit("Já existe uma conta com esse e-mail; nenhuma conta foi alterada.")
+            if db.scalar(select(User.id).where(func.regexp_replace(User.cpf_cnpj, '[^0-9]', '', 'g') == payload.cpf_cnpj)):
+                raise SystemExit("CPF ou CNPJ já cadastrado; nenhuma conta foi criada.")
             db.add(User(name=payload.name, email=str(payload.email).lower(),
                         cpf_cnpj=payload.cpf_cnpj, phone=payload.phone,
                         password_hash=hash_password(payload.password), role=UserRole.ADMIN))

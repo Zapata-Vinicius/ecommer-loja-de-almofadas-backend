@@ -22,6 +22,17 @@ def test_health_endpoint() -> None:
     assert response.json() == {"status": "ok"}
 
 
+def test_cors_allows_local_frontend_and_rejects_unknown_origin() -> None:
+    client = TestClient(app)
+    headers = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
+    allowed = client.options("/api/v1/auth/register", headers={**headers, "Origin": "http://localhost:3000"})
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert allowed.headers["access-control-allow-credentials"] == "true"
+    denied = client.options("/api/v1/auth/register", headers={**headers, "Origin": "https://unknown.example"})
+    assert "access-control-allow-origin" not in denied.headers
+
+
 def test_all_seven_tables_exist() -> None:
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())

@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -27,12 +28,15 @@ def register(
     db: Session = Depends(get_db),
 ) -> User:
     normalized_email = payload.email.strip().lower()
-    existing = db.scalar(select(User).where(User.email == normalized_email))
+    existing = db.scalar(select(User).where(func.lower(func.btrim(User.email)) == normalized_email))
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email already registered",
         )
+
+    if db.scalar(select(User.id).where(func.regexp_replace(User.cpf_cnpj, '[^0-9]', '', 'g') == payload.cpf_cnpj)):
+        raise HTTPException(status_code=409, detail="CPF or CNPJ already registered")
 
     user = User(
         name=payload.name.strip(),
@@ -43,7 +47,16 @@ def register(
         role=UserRole.CUSTOMER,
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", "")
+        if constraint in ("ix_users_email", "uq_users_normalized_email"):
+            raise HTTPException(status_code=409, detail="Email already registered") from exc
+        if constraint == "uq_users_normalized_document":
+            raise HTTPException(status_code=409, detail="CPF or CNPJ already registered") from exc
+        raise
     db.refresh(user)
     return user
 

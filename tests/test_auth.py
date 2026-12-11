@@ -47,6 +47,20 @@ def test_register_rejects_duplicate_email(client: TestClient) -> None:
     assert second.status_code == 409
 
 
+def test_register_rejects_duplicate_document_with_different_format(client: TestClient) -> None:
+    assert client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).status_code == 201
+    duplicate = {**REGISTER_PAYLOAD, "email": "outra@example.com", "cpf_cnpj": "123.456.789-01"}
+    response = client.post("/api/v1/auth/register", json=duplicate)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "CPF or CNPJ already registered"
+
+
+def test_register_rejects_duplicate_email_case_insensitive(client: TestClient) -> None:
+    assert client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD).status_code == 201
+    duplicate = {**REGISTER_PAYLOAD, "email": "MARIA@example.com", "cpf_cnpj": "98765432100"}
+    assert client.post("/api/v1/auth/register", json=duplicate).status_code == 409
+
+
 def test_register_rejects_role_injection(client: TestClient, db: Session) -> None:
     malicious_payload = {**REGISTER_PAYLOAD, "role": "admin"}
     response = client.post("/api/v1/auth/register", json=malicious_payload)

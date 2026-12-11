@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     # Seguro por padrão; só pode ser desligado explicitamente em dev/test.
     cookie_secure: bool = True
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    # Origens explícitas separadas por vírgula; em produção não há padrão.
+    cors_origins: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",
