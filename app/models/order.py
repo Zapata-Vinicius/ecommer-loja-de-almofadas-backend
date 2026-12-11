@@ -1,0 +1,119 @@
+import enum
+import uuid
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import DateTime, Enum as SAEnum, ForeignKey, Integer, String, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+
+if TYPE_CHECKING:
+    from app.models.product import ProductVariant
+    from app.models.shipment_invoice import ShipmentAndInvoice
+    from app.models.user import User
+
+
+class PaymentStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    PAID = "PAID"
+    FAILED = "FAILED"
+    REFUNDED = "REFUNDED"
+
+
+class FulfillmentStatus(str, enum.Enum):
+    PENDING_PAYMENT = "PENDING_PAYMENT"
+    PAID_IN_PRODUCTION = "PAID_IN_PRODUCTION"
+    READY_TO_SHIP = "READY_TO_SHIP"
+    INVOICED = "INVOICED"
+    LABEL_CREATED = "LABEL_CREATED"
+    SHIPPED = "SHIPPED"
+    DELIVERED = "DELIVERED"
+    ERROR = "ERROR"
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    shipping_address_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False
+    )
+    subtotal_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    shipping_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    payment_status: Mapped[PaymentStatus] = mapped_column(
+        SAEnum(
+            PaymentStatus,
+            name="payment_status",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+        ),
+        nullable=False,
+        default=PaymentStatus.PENDING,
+        server_default=PaymentStatus.PENDING.value,
+    )
+    fulfillment_status: Mapped[FulfillmentStatus] = mapped_column(
+        SAEnum(
+            FulfillmentStatus,
+            name="fulfillment_status",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+        ),
+        nullable=False,
+        default=FulfillmentStatus.PENDING_PAYMENT,
+        server_default=FulfillmentStatus.PENDING_PAYMENT.value,
+    )
+    external_payment_id: Mapped[str | None] = mapped_column(
+        String(255), unique=True, nullable=True
+    )
+    paid_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    user: Mapped["User"] = relationship(back_populates="orders")
+    items: Mapped[list["OrderItem"]] = relationship(
+        back_populates="order", cascade="all, delete-orphan"
+    )
+    shipment_and_invoice: Mapped["ShipmentAndInvoice | None"] = relationship(
+        back_populates="order", uselist=False, cascade="all, delete-orphan"
+    )
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    order_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    variant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("product_variants.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    customization_data: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    custom_file_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+
+    order: Mapped["Order"] = relationship(back_populates="items")
+    variant: Mapped["ProductVariant"] = relationship(back_populates="order_items")

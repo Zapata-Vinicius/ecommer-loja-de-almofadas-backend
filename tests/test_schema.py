@@ -1,0 +1,68 @@
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect
+
+from app.db.session import engine
+from app.main import app
+
+EXPECTED_TABLES = {
+    "users",
+    "addresses",
+    "products",
+    "product_variants",
+    "orders",
+    "order_items",
+    "shipments_and_invoices",
+}
+
+
+def test_health_endpoint() -> None:
+    client = TestClient(app)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_all_seven_tables_exist() -> None:
+    inspector = inspect(engine)
+    existing_tables = set(inspector.get_table_names())
+    assert EXPECTED_TABLES.issubset(existing_tables)
+
+
+def test_key_columns_and_types() -> None:
+    inspector = inspect(engine)
+
+    # product_variants: stock_qty nullable (sob encomenda) e valores monetários em INTEGER
+    pv_columns = {col["name"]: col for col in inspector.get_columns("product_variants")}
+    assert pv_columns["stock_qty"]["nullable"] is True
+    assert "INTEGER" in str(pv_columns["price_cents"]["type"]).upper()
+    assert "JSONB" in str(pv_columns["attributes"]["type"]).upper()
+    assert "UUID" in str(pv_columns["id"]["type"]).upper()
+
+    # orders: valores monetários em INTEGER e snapshot JSONB
+    order_columns = {col["name"]: col for col in inspector.get_columns("orders")}
+    for money_col in ("subtotal_cents", "shipping_cents", "total_cents"):
+        assert "INTEGER" in str(order_columns[money_col]["type"]).upper()
+    assert "JSONB" in str(order_columns["shipping_address_snapshot"]["type"]).upper()
+
+    # order_items: unit_price_cents INTEGER, customization_data JSONB, custom_file_url VARCHAR
+    item_columns = {col["name"]: col for col in inspector.get_columns("order_items")}
+    assert "INTEGER" in str(item_columns["unit_price_cents"]["type"]).upper()
+    assert "JSONB" in str(item_columns["customization_data"]["type"]).upper()
+    assert item_columns["custom_file_url"]["nullable"] is True
+
+    # shipments_and_invoices: 1:1 com orders (unique constraint em order_id)
+    si_uniques = inspector.get_unique_constraints("shipments_and_invoices")
+    assert any(u["column_names"] == ["order_id"] for u in si_uniques)
+
+    # PostgreSQL enums criados
+    enum_names = {e["name"] for e in inspector.get_enums()}
+    expected_enums = {
+        "user_role",
+        "product_type",
+        "print_mode",
+        "payment_status",
+        "fulfillment_status",
+        "nfe_status",
+        "label_status",
+    }
+    assert expected_enums.issubset(enum_names)
