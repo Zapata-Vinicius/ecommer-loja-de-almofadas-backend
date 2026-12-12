@@ -39,6 +39,17 @@ class Settings(BaseSettings):
     # Origens explícitas separadas por vírgula; em produção não há padrão.
     cors_origins: str = ""
 
+    # Object Storage (arquivos nunca ficam em BLOB no PostgreSQL)
+    storage_backend: Literal["local", "r2"] = "local"
+    local_storage_dir: str = "storage"
+    r2_endpoint_url: str = ""
+    r2_bucket_name: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: SecretStr | None = None
+    r2_region: str = "auto"
+
+    upload_max_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -73,6 +84,32 @@ class Settings(BaseSettings):
 
         if not self.cookie_secure:
             errors.append("COOKIE_SECURE deve ser true em produção.")
+
+        if self.storage_backend != "r2":
+            errors.append(
+                "STORAGE_BACKEND deve ser 'r2' em produção (storage 'local' não é permitido)."
+            )
+        else:
+            r2_secret = (
+                self.r2_secret_access_key.get_secret_value().strip()
+                if self.r2_secret_access_key is not None
+                else ""
+            )
+            missing_r2 = [
+                env_name
+                for env_name, val in (
+                    ("R2_ENDPOINT_URL", self.r2_endpoint_url.strip()),
+                    ("R2_BUCKET_NAME", self.r2_bucket_name.strip()),
+                    ("R2_ACCESS_KEY_ID", self.r2_access_key_id.strip()),
+                    ("R2_SECRET_ACCESS_KEY", r2_secret),
+                )
+                if not val
+            ]
+            if missing_r2:
+                errors.append(
+                    "Credenciais obrigatórias do Cloudflare R2 ausentes em produção: "
+                    + ", ".join(missing_r2)
+                )
 
         if errors:
             raise ValueError(

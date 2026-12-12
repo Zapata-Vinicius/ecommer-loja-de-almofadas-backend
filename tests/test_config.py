@@ -7,6 +7,14 @@ from app.core.config import Settings
 
 STRONG_SECRET = secrets.token_urlsafe(64)
 
+VALID_R2_CONFIG: dict[str, object] = {
+    "storage_backend": "r2",
+    "r2_endpoint_url": "https://account-id.r2.cloudflarestorage.com",
+    "r2_bucket_name": "ecommerce-almofadas-prod",
+    "r2_access_key_id": "r2-access-key-id",
+    "r2_secret_access_key": "r2-secret-access-key-value",
+}
+
 
 def make_settings(**overrides: object) -> Settings:
     # _env_file=None: ignora o .env local; kwargs têm precedência sobre env vars.
@@ -55,7 +63,7 @@ def test_unknown_env_is_treated_as_production() -> None:
 
 def test_cookie_secure_defaults_to_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COOKIE_SECURE", raising=False)
-    s = make_settings(app_env="production", jwt_secret_key=STRONG_SECRET)
+    s = make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, **VALID_R2_CONFIG)
     assert s.cookie_secure is True
 
 
@@ -70,11 +78,38 @@ def test_samesite_none_requires_secure() -> None:
 
 
 def test_valid_production_config_is_accepted() -> None:
-    s = make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, cookie_secure=True)
+    s = make_settings(
+        app_env="production",
+        jwt_secret_key=STRONG_SECRET,
+        cookie_secure=True,
+        **VALID_R2_CONFIG,
+    )
     assert s.is_production is True
+    assert s.storage_backend == "r2"
+
+
+def test_production_rejects_local_storage_backend() -> None:
+    with pytest.raises(ValidationError, match="STORAGE_BACKEND"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            storage_backend="local",
+        )
+
+
+def test_production_requires_r2_credentials() -> None:
+    with pytest.raises(ValidationError, match="R2_ENDPOINT_URL"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            storage_backend="r2",
+        )
 
 
 def test_development_allows_insecure_cookie_for_local_http() -> None:
     s = make_settings(app_env="development", jwt_secret_key=STRONG_SECRET, cookie_secure=False)
     assert s.is_production is False
     assert s.cookie_secure is False
+    assert s.storage_backend == "local"

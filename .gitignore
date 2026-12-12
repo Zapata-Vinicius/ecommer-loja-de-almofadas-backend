@@ -9,3 +9,6 @@ __pycache__/
 .env.*
 *.env
 !.env.example
+
+# Diretório local de uploads (nunca versionar arquivos enviados)
+/storage/

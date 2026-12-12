@@ -1,0 +1,87 @@
+from typing import Any
+
+from app.services.storage.base import (
+    StorageAdapter,
+    StorageError,
+    validate_storage_key,
+)
+
+
+class R2StorageAdapter(StorageAdapter):
+    """Cloudflare R2 (S3-compatible) storage adapter."""
+
+    def __init__(
+        self,
+        *,
+        endpoint_url: str,
+        bucket_name: str,
+        access_key_id: str,
+        secret_access_key: str,
+        region: str = "auto",
+    ) -> None:
+        missing = [
+            name
+            for name, val in (
+                ("R2_ENDPOINT_URL", endpoint_url),
+                ("R2_BUCKET_NAME", bucket_name),
+                ("R2_ACCESS_KEY_ID", access_key_id),
+                ("R2_SECRET_ACCESS_KEY", secret_access_key),
+            )
+            if not val
+        ]
+        if missing:
+            raise StorageError(
+                "Missing required Cloudflare R2 configuration: " + ", ".join(missing)
+            )
+
+        self.bucket_name = bucket_name
+        self._endpoint_url = endpoint_url
+        self._access_key_id = access_key_id
+        self._secret_access_key = secret_access_key
+        self._region = region
+        self._client: Any = None
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            try:
+                import boto3  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise StorageError(
+                    "boto3 is required when STORAGE_BACKEND=r2. Install boto3 first."
+                ) from exc
+
+            self._client = boto3.client(
+                "s3",
+                endpoint_url=self._endpoint_url,
+                aws_access_key_id=self._access_key_id,
+                aws_secret_access_key=self._secret_access_key,
+                region_name=self._region,
+            )
+        return self._client
+
+    def save(self, file_key: str, data: bytes, content_type: str) -> str:
+        normalized = validate_storage_key(file_key)
+        self._get_client().put_object(
+            Bucket=self.bucket_name,
+            Key=normalized,
+            Body=data,
+            ContentType=content_type,
+        )
+        return normalized
+
+    def exists(self, file_key: str) -> bool:
+        normalized = validate_storage_key(file_key)
+        try:
+            self._get_client().head_object(Bucket=self.bucket_name, Key=normalized)
+            return True
+        except Exception:
+            return False
+
+    def read(self, file_key: str) -> bytes:
+        normalized = validate_storage_key(file_key)
+        resp = self._get_client().get_object(Bucket=self.bucket_name, Key=normalized)
+        return bytes(resp["Body"].read())
+
+    def delete(self, file_key: str) -> None:
+        normalized = validate_storage_key(file_key)
+        self._get_client().delete_object(Bucket=self.bucket_name, Key=normalized)

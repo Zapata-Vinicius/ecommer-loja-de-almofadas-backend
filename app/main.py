@@ -1,14 +1,16 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import auth, products
+from app.api.routes import auth, products, uploads
 from app.core.config import settings
+from app.core.middleware import UploadBodyLimitMiddleware
 
 app = FastAPI(title=settings.app_name)
 
 origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
 if not settings.is_production:
     origins += ["http://localhost:3000", "http://127.0.0.1:3000"]
+app.add_middleware(UploadBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -19,6 +21,7 @@ app.add_middleware(
 
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(products.router, prefix="/api/v1")
+app.include_router(uploads.router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["health"])
