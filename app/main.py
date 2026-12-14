@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import auth, orders, products, uploads
+from app.api.routes import addresses, auth, orders, products, uploads
 from app.core.config import settings
 from app.core.middleware import UploadBodyLimitMiddleware
 
@@ -20,6 +20,7 @@ app.add_middleware(
 )
 
 app.include_router(auth.router, prefix="/api/v1")
+app.include_router(addresses.router, prefix="/api/v1")
 app.include_router(products.router, prefix="/api/v1")
 app.include_router(uploads.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
