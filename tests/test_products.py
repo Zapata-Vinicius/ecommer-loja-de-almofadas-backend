@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
+from app.models.product import PrintMode
 from app.models.user import User
 from scripts.create_admin import create_admin_user
 
@@ -223,9 +224,14 @@ def test_full_catalog_crud_and_constraints(client: TestClient, db: Session) -> N
     db.add(
         OrderItem(
             order_id=order.id,
+            product_id=uuid.UUID(product_id),
             variant_id=uuid.UUID(v1["id"]),
             quantity=1,
             unit_price_cents=5990,
+            product_name_snapshot=PRODUCT_PAYLOAD["name"],
+            sku_snapshot=v1["sku"],
+            variant_attributes_snapshot=v1["attributes"],
+            print_mode_snapshot=PrintMode(PRODUCT_PAYLOAD["print_mode"]),
         )
     )
     db.commit()

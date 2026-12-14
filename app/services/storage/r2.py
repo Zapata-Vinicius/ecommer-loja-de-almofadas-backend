@@ -71,11 +71,23 @@ class R2StorageAdapter(StorageAdapter):
 
     def exists(self, file_key: str) -> bool:
         normalized = validate_storage_key(file_key)
+        client = self._get_client()
         try:
-            self._get_client().head_object(Bucket=self.bucket_name, Key=normalized)
+            client.head_object(Bucket=self.bucket_name, Key=normalized)
             return True
-        except Exception:
-            return False
+        except Exception as exc:
+            # Só "não encontrado" vira False. Falhas de rede/credencial não podem
+            # ser confundidas com "arquivo inexistente": propagam como StorageError.
+            response = getattr(exc, "response", None)
+            if isinstance(response, dict):
+                error = response.get("Error") or {}
+                code = str(error.get("Code", ""))
+                status_code = (response.get("ResponseMetadata") or {}).get(
+                    "HTTPStatusCode"
+                )
+                if code in {"404", "NoSuchKey", "NotFound"} or status_code == 404:
+                    return False
+            raise StorageError("Failed to check object existence in R2.") from exc
 
     def read(self, file_key: str) -> bytes:
         normalized = validate_storage_key(file_key)

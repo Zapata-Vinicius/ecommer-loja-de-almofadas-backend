@@ -29,6 +29,11 @@ def get_storage_adapter(app_settings: Settings | None = None) -> StorageAdapter:
     raise StorageError(f"Unsupported STORAGE_BACKEND: {cfg.storage_backend!r}")
 
 
+def get_storage_adapter_dep() -> StorageAdapter:
+    """Dependência FastAPI sem parâmetros (evita expor Settings no body/OpenAPI)."""
+    return get_storage_adapter()
+
+
 __all__ = [
     "LocalStorageAdapter",
     "R2StorageAdapter",
@@ -36,5 +41,6 @@ __all__ = [
     "StorageError",
     "StoragePathError",
     "get_storage_adapter",
+    "get_storage_adapter_dep",
     "validate_storage_key",
 ]

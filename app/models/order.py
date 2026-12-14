@@ -3,14 +3,24 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Enum as SAEnum, ForeignKey, Integer, String, func
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    Enum as SAEnum,
+    ForeignKey,
+    Integer,
+    String,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 
+from app.models.product import PrintMode
+
 if TYPE_CHECKING:
-    from app.models.product import ProductVariant
+    from app.models.product import Product, ProductVariant
     from app.models.shipment_invoice import ShipmentAndInvoice
     from app.models.user import User
 
@@ -35,6 +45,11 @@ class FulfillmentStatus(str, enum.Enum):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        CheckConstraint("subtotal_cents >= 0", name="subtotal_cents_non_negative"),
+        CheckConstraint("shipping_cents >= 0", name="shipping_cents_non_negative"),
+        CheckConstraint("total_cents >= 0", name="total_cents_non_negative"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -83,7 +98,9 @@ class Order(Base):
 
     user: Mapped["User"] = relationship(back_populates="orders")
     items: Mapped[list["OrderItem"]] = relationship(
-        back_populates="order", cascade="all, delete-orphan"
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderItem.position",
     )
     shipment_and_invoice: Mapped["ShipmentAndInvoice | None"] = relationship(
         back_populates="order", uselist=False, cascade="all, delete-orphan"
@@ -92,6 +109,10 @@ class Order(Base):
 
 class OrderItem(Base):
     __tablename__ = "order_items"
+    __table_args__ = (
+        CheckConstraint("quantity > 0", name="quantity_positive"),
+        CheckConstraint("unit_price_cents >= 0", name="unit_price_cents_non_negative"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -108,12 +129,41 @@ class OrderItem(Base):
         nullable=False,
         index=True,
     )
+    product_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("products.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    # Ordem das linhas como enviadas pelo cliente (estável no detalhe do pedido).
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
     unit_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Snapshots: mudanças futuras no catálogo não alteram pedidos antigos.
+    product_name_snapshot: Mapped[str] = mapped_column(String(255), nullable=False)
+    sku_snapshot: Mapped[str] = mapped_column(String(100), nullable=False)
+    variant_attributes_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False
+    )
+    print_mode_snapshot: Mapped[PrintMode] = mapped_column(
+        SAEnum(
+            PrintMode,
+            name="print_mode",
+            values_callable=lambda enum_cls: [member.value for member in enum_cls],
+            create_type=False,
+        ),
+        nullable=False,
+    )
+
     customization_data: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB, nullable=True
     )
-    custom_file_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    # Chave no Object Storage (nunca URL pública nem BLOB).
+    custom_file_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
 
     order: Mapped["Order"] = relationship(back_populates="items")
     variant: Mapped["ProductVariant"] = relationship(back_populates="order_items")
+    product: Mapped["Product"] = relationship()

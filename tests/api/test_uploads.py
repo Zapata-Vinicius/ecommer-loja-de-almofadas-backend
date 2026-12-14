@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.main import app
 from app.models.product import PrintMode, Product, ProductType
 from app.services.storage.local import LocalStorageAdapter
-from app.services.storage_service import get_storage_adapter
+from app.services.storage_service import get_storage_adapter_dep
 from scripts.create_admin import create_admin_user
 
 CUSTOMER_DATA = {
@@ -35,11 +35,11 @@ def local_storage_dir(tmp_path: Path) -> Generator[Path, None, None]:
     storage_dir = tmp_path / "uploads_root"
     storage_dir.mkdir()
     adapter = LocalStorageAdapter(storage_dir)
-    app.dependency_overrides[get_storage_adapter] = lambda: adapter
+    app.dependency_overrides[get_storage_adapter_dep] = lambda: adapter
     try:
         yield storage_dir
     finally:
-        app.dependency_overrides.pop(get_storage_adapter, None)
+        app.dependency_overrides.pop(get_storage_adapter_dep, None)
 
 
 def _create_product(

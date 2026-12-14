@@ -55,11 +55,42 @@ def test_key_columns_and_types() -> None:
         assert "INTEGER" in str(order_columns[money_col]["type"]).upper()
     assert "JSONB" in str(order_columns["shipping_address_snapshot"]["type"]).upper()
 
-    # order_items: unit_price_cents INTEGER, customization_data JSONB, custom_file_url VARCHAR
+    # order_items: unit_price_cents INTEGER, customization_data JSONB, custom_file_key VARCHAR
     item_columns = {col["name"]: col for col in inspector.get_columns("order_items")}
     assert "INTEGER" in str(item_columns["unit_price_cents"]["type"]).upper()
     assert "JSONB" in str(item_columns["customization_data"]["type"]).upper()
-    assert item_columns["custom_file_url"]["nullable"] is True
+    assert "custom_file_url" not in item_columns
+    assert item_columns["custom_file_key"]["nullable"] is True
+    assert "VARCHAR" in str(item_columns["custom_file_key"]["type"]).upper()
+
+    # order_items: snapshots imutáveis do catálogo (NOT NULL)
+    assert "UUID" in str(item_columns["product_id"]["type"]).upper()
+    assert item_columns["product_id"]["nullable"] is False
+    assert item_columns["product_name_snapshot"]["nullable"] is False
+    assert item_columns["sku_snapshot"]["nullable"] is False
+    assert item_columns["print_mode_snapshot"]["nullable"] is False
+    assert item_columns["variant_attributes_snapshot"]["nullable"] is False
+    assert "JSONB" in str(item_columns["variant_attributes_snapshot"]["type"]).upper()
+
+    item_fks = inspector.get_foreign_keys("order_items")
+    product_fk = next(fk for fk in item_fks if fk["constrained_columns"] == ["product_id"])
+    assert product_fk["referred_table"] == "products"
+    assert product_fk["options"].get("ondelete") == "RESTRICT"
+
+    # CHECK constraints de dinheiro/quantidade/estoque
+    def _checks(table: str) -> set[str]:
+        return {c["name"] for c in inspector.get_check_constraints(table)}
+
+    assert {
+        "ck_order_items_quantity_positive",
+        "ck_order_items_unit_price_cents_non_negative",
+    }.issubset(_checks("order_items"))
+    assert {
+        "ck_orders_subtotal_cents_non_negative",
+        "ck_orders_shipping_cents_non_negative",
+        "ck_orders_total_cents_non_negative",
+    }.issubset(_checks("orders"))
+    assert "ck_product_variants_stock_qty_non_negative" in _checks("product_variants")
 
     # shipments_and_invoices: 1:1 com orders (unique constraint em order_id)
     si_uniques = inspector.get_unique_constraints("shipments_and_invoices")

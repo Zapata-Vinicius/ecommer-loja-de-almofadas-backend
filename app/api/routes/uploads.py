@@ -7,7 +7,7 @@ from app.api.deps import require_customer
 from app.db.session import get_db
 from app.models.user import User
 from app.schemas.upload import PrintUploadResponse
-from app.services.storage_service import StorageAdapter, get_storage_adapter
+from app.services.storage_service import StorageAdapter, get_storage_adapter_dep
 from app.services.upload_service import upload_custom_print
 
 router = APIRouter(prefix="/uploads", tags=["uploads"])
@@ -23,7 +23,7 @@ async def create_print_upload(
     product_id: uuid.UUID = Form(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_customer),
-    storage: StorageAdapter = Depends(get_storage_adapter),
+    storage: StorageAdapter = Depends(get_storage_adapter_dep),
 ) -> PrintUploadResponse:
     return await upload_custom_print(
         db=db,
