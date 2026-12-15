@@ -179,11 +179,22 @@ def item(variant: ProductVariant, quantity: int = 1, **extra: Any) -> dict[str, 
 
 
 def post_order(
-    customer: Customer, address: Address, items: list[dict[str, Any]], **extra: Any
+    customer: Customer,
+    address: Address,
+    items: list[dict[str, Any]],
+    shipping_service_code: str = "mock_pac",
+    headers: dict[str, str] | None = None,
+    **extra: Any,
 ):
     return customer.client.post(
         "/api/v1/orders",
-        json={"address_id": str(address.id), "items": items, **extra},
+        json={
+            "address_id": str(address.id),
+            "shipping_service_code": shipping_service_code,
+            "items": items,
+            **extra,
+        },
+        headers=headers,
     )
 
 
@@ -293,8 +304,11 @@ def test_create_ready_made_order_happy_path(db: Session, customer: Customer) -> 
     body = resp.json()
 
     assert body["subtotal_cents"] == 3 * 5990
-    assert body["shipping_cents"] == 0
-    assert body["total_cents"] == 3 * 5990
+    assert body["shipping_cents"] == 1990
+    assert body["total_cents"] == 3 * 5990 + 1990
+    assert body["shipping_service_code"] == "mock_pac"
+    assert body["shipping_service_name"] == "PAC (Mock)"
+    assert body["shipping_estimated_days"] == 7
     assert body["payment_status"] == "PENDING"
     assert body["fulfillment_status"] == "PENDING_PAYMENT"
     assert body["paid_at"] is None
@@ -376,7 +390,8 @@ def test_price_comes_from_db_multiple_items_and_variants(
     body = resp.json()
     expected = 2 * 4990 + 12345 + 5 * 1
     assert body["subtotal_cents"] == expected
-    assert body["total_cents"] == expected
+    assert body["shipping_cents"] == 1990
+    assert body["total_cents"] == expected + 1990
     # ordem das linhas preservada
     assert [i["variant_id"] for i in body["items"]] == [str(v1.id), str(v2.id), str(v3.id)]
 
@@ -406,7 +421,7 @@ def test_order_item_snapshot_survives_catalog_change(
     assert line["sku"] == original_sku
     assert line["unit_price_cents"] == 5000
     assert line["variant_attributes"] == {"size": "45x45", "fabric": "suede"}
-    assert body["total_cents"] == 10000
+    assert body["total_cents"] == 10000 + 1990
 
 
 def test_total_overflow_returns_422(db: Session, customer: Customer) -> None:
@@ -620,7 +635,11 @@ def test_nonexistent_address_returns_422(db: Session, customer: Customer) -> Non
     variant = make_variant(db)
     resp = customer.client.post(
         "/api/v1/orders",
-        json={"address_id": str(uuid.uuid4()), "items": [item(variant)]},
+        json={
+            "address_id": str(uuid.uuid4()),
+            "shipping_service_code": "mock_pac",
+            "items": [item(variant)],
+        },
     )
     assert resp.status_code == 422
     assert resp.json()["detail"]["code"] == "invalid_address"
@@ -765,7 +784,7 @@ def test_list_orders_newest_first_with_summary(db: Session, customer: Customer) 
     assert body["offset"] == 0
     newest = body["items"][0]
     assert newest["item_count"] == 3
-    assert newest["total_cents"] == 3 * 3 * 100
+    assert newest["total_cents"] == 3 * 3 * 100 + 1990
     assert newest["payment_status"] == "PENDING"
     assert "items" not in newest
 

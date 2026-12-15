@@ -93,6 +93,7 @@ def test_concurrent_orders_do_not_oversell(db: Session, tmp_path: Path) -> None:
             assert user is not None
             payload = OrderCreate(
                 address_id=address_id,
+                shipping_service_code="mock_pac",
                 items=[
                     OrderItemCreate(
                         product_id=product_id,
@@ -155,6 +156,7 @@ def test_concurrent_multi_variant_orders_no_deadlock(db: Session, tmp_path: Path
             assert user is not None
             payload = OrderCreate(
                 address_id=address_id,
+                shipping_service_code="mock_pac",
                 items=[
                     OrderItemCreate(product_id=pid, variant_id=vid, quantity=1)
                     for pid, vid in ordered_pairs

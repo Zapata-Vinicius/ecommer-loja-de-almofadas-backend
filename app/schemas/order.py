@@ -26,6 +26,7 @@ class OrderCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     address_id: uuid.UUID
+    shipping_service_code: str = Field(min_length=1, max_length=64)
     items: list[OrderItemCreate] = Field(min_length=1, max_length=MAX_ITEMS_PER_ORDER)
 
 
@@ -60,6 +61,9 @@ class OrderResponse(BaseModel):
     subtotal_cents: int
     shipping_cents: int
     total_cents: int
+    shipping_service_code: str | None
+    shipping_service_name: str | None
+    shipping_estimated_days: int | None
     shipping_address: dict[str, Any] = Field(
         validation_alias="shipping_address_snapshot"
     )

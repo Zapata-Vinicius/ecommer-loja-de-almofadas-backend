@@ -9,15 +9,41 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 NON_PRODUCTION_ENVS = frozenset({"development", "test"})
 
 MIN_JWT_SECRET_LENGTH = 32
+MIN_WEBHOOK_SECRET_LENGTH = 32
+DEFAULT_MOCK_WEBHOOK_SECRET = "dev-mock-webhook-secret"
 
 # Valores de exemplo/legados que nunca podem ser usados fora do dev local.
 KNOWN_INSECURE_SECRETS = frozenset(
     {
         "dev-insecure-secret-key-change-in-production-32bytes",
         "change-me-to-a-long-random-secret-key-in-production",
+        DEFAULT_MOCK_WEBHOOK_SECRET,
     }
 )
 INSECURE_SECRET_MARKERS = ("change-me", "changeme", "insecure", "example", "secret-key")
+
+
+def _validate_production_secret(
+    env_name: str, secret: str, *, min_length: int
+) -> list[str]:
+    errors: list[str] = []
+    if not secret.strip() or len(secret) < min_length:
+        errors.append(
+            f"{env_name} é obrigatório e deve ter pelo menos {min_length} caracteres em produção."
+        )
+        return errors
+
+    lowered = secret.lower()
+    if secret in KNOWN_INSECURE_SECRETS or any(
+        marker in lowered for marker in INSECURE_SECRET_MARKERS
+    ):
+        errors.append(
+            f"{env_name} usa um valor de exemplo/previsível. Gere uma chave "
+            "aleatória, ex.: python -c \"import secrets; print(secrets.token_urlsafe(64))\""
+        )
+    if len(set(secret)) < 10:
+        errors.append(f"{env_name} tem baixa entropia (poucos caracteres distintos).")
+    return errors
 
 
 class Settings(BaseSettings):
@@ -50,6 +76,13 @@ class Settings(BaseSettings):
 
     upload_max_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 
+    # Provedores externos (isolados em app/services/ com implementação Mock inicial)
+    shipping_provider: Literal["mock"] = "mock"
+    payment_provider: Literal["mock", "mercadopago", "asaas", "stripe"] = "mock"
+    payment_webhook_secret: SecretStr = Field(
+        default=SecretStr(DEFAULT_MOCK_WEBHOOK_SECRET)
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -70,17 +103,26 @@ class Settings(BaseSettings):
 
         errors: list[str] = []
 
-        secret = self.jwt_secret_key.get_secret_value()
-        lowered = secret.lower()
-        if secret in KNOWN_INSECURE_SECRETS or any(
-            marker in lowered for marker in INSECURE_SECRET_MARKERS
-        ):
-            errors.append(
-                "JWT_SECRET_KEY usa um valor de exemplo/previsível. Gere uma chave "
-                "aleatória, ex.: python -c \"import secrets; print(secrets.token_urlsafe(64))\""
+        errors.extend(
+            _validate_production_secret(
+                "JWT_SECRET_KEY",
+                self.jwt_secret_key.get_secret_value(),
+                min_length=MIN_JWT_SECRET_LENGTH,
             )
-        if len(set(secret)) < 10:
-            errors.append("JWT_SECRET_KEY tem baixa entropia (poucos caracteres distintos).")
+        )
+
+        if self.payment_provider == "mock":
+            errors.append(
+                "PAYMENT_PROVIDER não pode ser 'mock' em produção."
+            )
+
+        errors.extend(
+            _validate_production_secret(
+                "PAYMENT_WEBHOOK_SECRET",
+                self.payment_webhook_secret.get_secret_value(),
+                min_length=MIN_WEBHOOK_SECRET_LENGTH,
+            )
+        )
 
         if not self.cookie_secure:
             errors.append("COOKIE_SECURE deve ser true em produção.")

@@ -6,6 +6,7 @@ import pytest
 from app.core.config import Settings
 
 STRONG_SECRET = secrets.token_urlsafe(64)
+STRONG_WEBHOOK_SECRET = secrets.token_urlsafe(64)
 
 VALID_R2_CONFIG: dict[str, object] = {
     "storage_backend": "r2",
@@ -13,6 +14,16 @@ VALID_R2_CONFIG: dict[str, object] = {
     "r2_bucket_name": "ecommerce-almofadas-prod",
     "r2_access_key_id": "r2-access-key-id",
     "r2_secret_access_key": "r2-secret-access-key-value",
+}
+
+VALID_PAYMENT_PROD_CONFIG: dict[str, object] = {
+    "payment_provider": "mercadopago",
+    "payment_webhook_secret": STRONG_WEBHOOK_SECRET,
+}
+
+VALID_PROD_CONFIG: dict[str, object] = {
+    **VALID_R2_CONFIG,
+    **VALID_PAYMENT_PROD_CONFIG,
 }
 
 
@@ -63,7 +74,7 @@ def test_unknown_env_is_treated_as_production() -> None:
 
 def test_cookie_secure_defaults_to_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("COOKIE_SECURE", raising=False)
-    s = make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, **VALID_R2_CONFIG)
+    s = make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, **VALID_PROD_CONFIG)
     assert s.cookie_secure is True
 
 
@@ -82,10 +93,11 @@ def test_valid_production_config_is_accepted() -> None:
         app_env="production",
         jwt_secret_key=STRONG_SECRET,
         cookie_secure=True,
-        **VALID_R2_CONFIG,
+        **VALID_PROD_CONFIG,
     )
     assert s.is_production is True
     assert s.storage_backend == "r2"
+    assert s.payment_provider == "mercadopago"
 
 
 def test_production_rejects_local_storage_backend() -> None:
@@ -113,3 +125,63 @@ def test_development_allows_insecure_cookie_for_local_http() -> None:
     assert s.is_production is False
     assert s.cookie_secure is False
     assert s.storage_backend == "local"
+
+
+def test_production_rejects_mock_payment_provider() -> None:
+    with pytest.raises(ValidationError, match="PAYMENT_PROVIDER"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            **VALID_R2_CONFIG,
+            payment_provider="mock",
+            payment_webhook_secret=STRONG_WEBHOOK_SECRET,
+        )
+
+
+def test_production_rejects_default_webhook_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PAYMENT_WEBHOOK_SECRET", raising=False)
+    with pytest.raises(ValidationError, match="PAYMENT_WEBHOOK_SECRET"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            **VALID_R2_CONFIG,
+            payment_provider="mercadopago",
+        )
+
+
+@pytest.mark.parametrize(
+    "weak_webhook_secret",
+    [
+        "",
+        " " * 40,
+        "curta",
+        "dev-mock-webhook-secret",
+        "dev-insecure-secret-key-change-in-production-32bytes",
+        "change-me-to-a-long-random-secret-key-in-production",
+        "a" * 64,
+    ],
+)
+def test_production_rejects_weak_webhook_secret(weak_webhook_secret: str) -> None:
+    with pytest.raises(ValidationError, match="PAYMENT_WEBHOOK_SECRET"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            **VALID_R2_CONFIG,
+            payment_provider="mercadopago",
+            payment_webhook_secret=weak_webhook_secret,
+        )
+
+
+@pytest.mark.parametrize("env_name", ["development", "test"])
+def test_non_production_allows_mock_payment_and_default_webhook_secret(
+    monkeypatch: pytest.MonkeyPatch, env_name: str
+) -> None:
+    monkeypatch.delenv("PAYMENT_PROVIDER", raising=False)
+    monkeypatch.delenv("PAYMENT_WEBHOOK_SECRET", raising=False)
+    s = make_settings(app_env=env_name, jwt_secret_key=STRONG_SECRET, cookie_secure=False)
+    assert s.is_production is False
+    assert s.payment_provider == "mock"
+    assert s.payment_webhook_secret.get_secret_value() == "dev-mock-webhook-secret"

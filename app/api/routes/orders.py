@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_customer
@@ -8,7 +8,10 @@ from app.db.session import get_db
 from app.models.order import Order
 from app.models.user import User
 from app.schemas.order import OrderCreate, OrderListResponse, OrderResponse
-from app.services import order_service
+from app.schemas.payment import CheckoutResponseSchema
+from app.services import order_service, payment_service
+from app.services.payment import PaymentProvider, get_payment_provider_dep
+from app.services.shipping import ShippingProvider, get_shipping_provider_dep
 from app.services.storage_service import StorageAdapter, get_storage_adapter_dep
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -17,12 +20,39 @@ router = APIRouter(prefix="/orders", tags=["orders"])
 @router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
 def create_order(
     payload: OrderCreate,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_customer),
     storage: StorageAdapter = Depends(get_storage_adapter_dep),
+    shipping_provider: ShippingProvider = Depends(get_shipping_provider_dep),
 ) -> Order:
-    return order_service.create_order(
-        db, user=current_user, payload=payload, storage=storage
+    order, replayed = order_service.create_order_with_idempotency(
+        db,
+        user=current_user,
+        payload=payload,
+        storage=storage,
+        shipping_provider=shipping_provider,
+        idempotency_key=idempotency_key,
+    )
+    if replayed:
+        response.status_code = status.HTTP_200_OK
+        response.headers["Idempotency-Replayed"] = "true"
+    return order
+
+
+@router.post("/{order_id}/checkout", response_model=CheckoutResponseSchema)
+def checkout_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_customer),
+    payment_provider: PaymentProvider = Depends(get_payment_provider_dep),
+) -> CheckoutResponseSchema:
+    return payment_service.create_order_checkout(
+        db,
+        user=current_user,
+        order_id=order_id,
+        payment_provider=payment_provider,
     )
 
 

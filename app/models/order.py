@@ -8,9 +8,11 @@ from sqlalchemy import (
     DateTime,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     String,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -49,6 +51,17 @@ class Order(Base):
         CheckConstraint("subtotal_cents >= 0", name="subtotal_cents_non_negative"),
         CheckConstraint("shipping_cents >= 0", name="shipping_cents_non_negative"),
         CheckConstraint("total_cents >= 0", name="total_cents_non_negative"),
+        CheckConstraint(
+            "shipping_estimated_days IS NULL OR shipping_estimated_days >= 0",
+            name="shipping_estimated_days_non_negative",
+        ),
+        Index(
+            "uq_orders_payment_provider_external_payment_id",
+            "payment_provider",
+            "external_payment_id",
+            unique=True,
+            postgresql_where=text("external_payment_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -66,6 +79,9 @@ class Order(Base):
     subtotal_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     shipping_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     total_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    shipping_service_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    shipping_service_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    shipping_estimated_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payment_status: Mapped[PaymentStatus] = mapped_column(
         SAEnum(
             PaymentStatus,
@@ -86,6 +102,7 @@ class Order(Base):
         default=FulfillmentStatus.PENDING_PAYMENT,
         server_default=FulfillmentStatus.PENDING_PAYMENT.value,
     )
+    payment_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
     external_payment_id: Mapped[str | None] = mapped_column(
         String(255), unique=True, nullable=True
     )

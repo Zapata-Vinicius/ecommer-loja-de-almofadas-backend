@@ -1,7 +1,16 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import addresses, auth, orders, products, uploads
+from app.api.routes import (
+    addresses,
+    auth,
+    dev_payments,
+    orders,
+    products,
+    shipping,
+    uploads,
+    webhooks,
+)
 from app.core.config import settings
 from app.core.middleware import UploadBodyLimitMiddleware
 
@@ -16,14 +25,19 @@ app.add_middleware(
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Idempotency-Key"],
+    expose_headers=["Idempotency-Replayed"],
 )
 
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(addresses.router, prefix="/api/v1")
 app.include_router(products.router, prefix="/api/v1")
 app.include_router(uploads.router, prefix="/api/v1")
+app.include_router(shipping.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
+app.include_router(webhooks.router, prefix="/api/v1")
+if settings.payment_provider == "mock" and not settings.is_production:
+    app.include_router(dev_payments.router, prefix="/api/v1")
 
 
 @app.get("/health", tags=["health"])
