@@ -2,6 +2,8 @@ from pathlib import Path
 
 from app.services.storage.base import (
     StorageAdapter,
+    StorageError,
+    StorageObjectNotFoundError,
     StoragePathError,
     validate_storage_key,
 )
@@ -25,20 +27,46 @@ class LocalStorageAdapter(StorageAdapter):
 
     def save(self, file_key: str, data: bytes, content_type: str) -> str:
         normalized = validate_storage_key(file_key)
-        target = self.resolve_path(normalized)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        try:
+            target = self.resolve_path(normalized)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        except OSError as exc:
+            raise StorageError(
+                f"Failed to save object in local storage: {exc}"
+            ) from exc
         return normalized
 
     def exists(self, file_key: str) -> bool:
-        target = self.resolve_path(file_key)
-        return target.is_file()
+        try:
+            target = self.resolve_path(file_key)
+            return target.is_file()
+        except OSError as exc:
+            raise StorageError(
+                f"Failed to check object existence in local storage: {exc}"
+            ) from exc
 
     def read(self, file_key: str) -> bytes:
-        target = self.resolve_path(file_key)
-        return target.read_bytes()
+        try:
+            target = self.resolve_path(file_key)
+            return target.read_bytes()
+        except FileNotFoundError as exc:
+            raise StorageObjectNotFoundError(
+                f"Object not found in local storage: {file_key}"
+            ) from exc
+        except OSError as exc:
+            raise StorageError(
+                f"Failed to read object from local storage: {exc}"
+            ) from exc
 
     def delete(self, file_key: str) -> None:
-        target = self.resolve_path(file_key)
-        if target.is_file():
-            target.unlink()
+        try:
+            target = self.resolve_path(file_key)
+            if target.is_file():
+                target.unlink()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise StorageError(
+                f"Failed to delete object from local storage: {exc}"
+            ) from exc

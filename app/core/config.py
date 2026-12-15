@@ -78,6 +78,7 @@ class Settings(BaseSettings):
 
     # Provedores externos (isolados em app/services/ com implementação Mock inicial)
     shipping_provider: Literal["mock"] = "mock"
+    invoice_provider: Literal["mock", "bling"] = "mock"
     payment_provider: Literal["mock", "mercadopago", "asaas", "stripe"] = "mock"
     payment_webhook_secret: SecretStr = Field(
         default=SecretStr(DEFAULT_MOCK_WEBHOOK_SECRET)
@@ -114,6 +115,11 @@ class Settings(BaseSettings):
         if self.payment_provider == "mock":
             errors.append(
                 "PAYMENT_PROVIDER não pode ser 'mock' em produção."
+            )
+
+        if self.invoice_provider == "mock":
+            errors.append(
+                "INVOICE_PROVIDER não pode ser 'mock' em produção."
             )
 
         errors.extend(

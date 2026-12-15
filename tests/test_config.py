@@ -21,9 +21,14 @@ VALID_PAYMENT_PROD_CONFIG: dict[str, object] = {
     "payment_webhook_secret": STRONG_WEBHOOK_SECRET,
 }
 
+VALID_INVOICE_PROD_CONFIG: dict[str, object] = {
+    "invoice_provider": "bling",
+}
+
 VALID_PROD_CONFIG: dict[str, object] = {
     **VALID_R2_CONFIG,
     **VALID_PAYMENT_PROD_CONFIG,
+    **VALID_INVOICE_PROD_CONFIG,
 }
 
 
@@ -98,6 +103,7 @@ def test_valid_production_config_is_accepted() -> None:
     assert s.is_production is True
     assert s.storage_backend == "r2"
     assert s.payment_provider == "mercadopago"
+    assert s.invoice_provider == "bling"
 
 
 def test_production_rejects_local_storage_backend() -> None:
@@ -181,7 +187,21 @@ def test_non_production_allows_mock_payment_and_default_webhook_secret(
 ) -> None:
     monkeypatch.delenv("PAYMENT_PROVIDER", raising=False)
     monkeypatch.delenv("PAYMENT_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("INVOICE_PROVIDER", raising=False)
     s = make_settings(app_env=env_name, jwt_secret_key=STRONG_SECRET, cookie_secure=False)
     assert s.is_production is False
     assert s.payment_provider == "mock"
+    assert s.invoice_provider == "mock"
     assert s.payment_webhook_secret.get_secret_value() == "dev-mock-webhook-secret"
+
+
+def test_production_rejects_mock_invoice_provider() -> None:
+    with pytest.raises(ValidationError, match="INVOICE_PROVIDER"):
+        make_settings(
+            app_env="production",
+            jwt_secret_key=STRONG_SECRET,
+            cookie_secure=True,
+            **VALID_R2_CONFIG,
+            **VALID_PAYMENT_PROD_CONFIG,
+            invoice_provider="mock",
+        )

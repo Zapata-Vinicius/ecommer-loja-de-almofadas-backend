@@ -10,6 +10,10 @@ class StoragePathError(StorageError):
     """Raised when a storage key is unsafe or escapes the storage root."""
 
 
+class StorageObjectNotFoundError(StorageError):
+    """Raised when the requested object does not exist in storage."""
+
+
 def validate_storage_key(file_key: str) -> str:
     """Validate that file_key is a clean relative POSIX path without traversal."""
     if not file_key or "\x00" in file_key or "\\" in file_key:

@@ -2,6 +2,7 @@ from app.core.config import Settings, settings
 from app.services.storage.base import (
     StorageAdapter,
     StorageError,
+    StorageObjectNotFoundError,
     StoragePathError,
     validate_storage_key,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "R2StorageAdapter",
     "StorageAdapter",
     "StorageError",
+    "StorageObjectNotFoundError",
     "StoragePathError",
     "get_storage_adapter",
     "get_storage_adapter_dep",

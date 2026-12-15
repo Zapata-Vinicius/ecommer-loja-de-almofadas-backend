@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import (
     addresses,
+    admin_orders,
     auth,
     dev_payments,
     orders,
@@ -35,6 +36,7 @@ app.include_router(products.router, prefix="/api/v1")
 app.include_router(uploads.router, prefix="/api/v1")
 app.include_router(shipping.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
+app.include_router(admin_orders.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
 if settings.payment_provider == "mock" and not settings.is_production:
     app.include_router(dev_payments.router, prefix="/api/v1")

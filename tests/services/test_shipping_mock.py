@@ -1,5 +1,6 @@
-"""Testes unitários do MockShippingProvider (Etapa 4A)."""
+"""Testes unitários do MockShippingProvider (Etapas 4A e 5A)."""
 
+from pathlib import Path
 from types import SimpleNamespace
 import uuid
 
@@ -9,6 +10,7 @@ from app.services.shipping import (
     MockShippingProvider,
     ShippingItemDimensions,
 )
+from app.services.storage.local import LocalStorageAdapter
 
 
 def test_mock_shipping_quote_returns_two_fixed_options() -> None:
@@ -40,13 +42,33 @@ def test_mock_shipping_quote_empty_items_returns_empty() -> None:
     assert provider.quote_shipping([], "01001000") == []
 
 
-def test_mock_shipping_create_label_stub() -> None:
-    provider = MockShippingProvider()
+def test_mock_shipping_create_label_persists_valid_pdf_in_storage(
+    tmp_path: Path,
+) -> None:
+    storage = LocalStorageAdapter(tmp_path / "storage_root")
+    provider = MockShippingProvider(storage=storage)
     order_id = uuid.uuid4()
-    fake_order = SimpleNamespace(id=order_id)
+    fake_order = SimpleNamespace(
+        id=order_id,
+        shipping_service_name="PAC (Mock)",
+        shipping_address_snapshot={
+            "zip_code": "01001-000",
+            "city": "Sao Paulo",
+            "state": "SP",
+        },
+    )
 
-    label = provider.create_label(fake_order, nfe_key="35261200000000000000550010000000011000000010")  # type: ignore[arg-type]
+    label = provider.create_label(
+        fake_order,  # type: ignore[arg-type]
+        nfe_key="35261200000000000000550010000000011000000010",
+    )
 
     assert label.provider == "mock"
     assert label.tracking_code == f"MOCK{order_id.hex[:10].upper()}"
-    assert str(order_id) in label.label_pdf_url
+    assert label.label_pdf_url == f"documents/labels/{order_id}.pdf"
+    assert storage.exists(label.label_pdf_url)
+
+    pdf_bytes = storage.read(label.label_pdf_url)
+    assert pdf_bytes.startswith(b"%PDF-1.4\n")
+    assert b"%%EOF" in pdf_bytes
+    assert label.tracking_code.encode("ascii") in pdf_bytes
