@@ -73,6 +73,9 @@ class Settings(BaseSettings):
     r2_access_key_id: str = ""
     r2_secret_access_key: SecretStr | None = None
     r2_region: str = "auto"
+    # URL pública opcional (CDN / domínio dedicado restrito ao prefixo catalog/).
+    # Quando vazio, as imagens do catálogo são servidas pelo endpoint público do FastAPI.
+    catalog_public_base_url: str = ""
 
     upload_max_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 

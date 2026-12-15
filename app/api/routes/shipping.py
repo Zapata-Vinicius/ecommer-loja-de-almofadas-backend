@@ -36,7 +36,7 @@ def quote_shipping(
     items_with_dimensions: list[ShippingItemDimensions] = []
     for index, item in enumerate(payload.items):
         pair = variants_by_id.get(item.variant_id)
-        if pair is None or pair[1].active is not True:
+        if pair is None or pair[0].active is not True or pair[1].active is not True:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={

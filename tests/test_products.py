@@ -205,11 +205,15 @@ def test_full_catalog_crud_and_constraints(client: TestClient, db: Session) -> N
     assert patch_v1.status_code == 200
     assert patch_v1.json()["stock_qty"] == 0
 
-    # Delete variant NOT referenced in order_items -> 204
+    # Soft-deactivate variant NOT referenced in order_items -> 204, preserved in DB with active=False
     del_v2 = client.delete(f"/api/v1/admin/variants/{v2['id']}")
     assert del_v2.status_code == 204
+    db.expire_all()
+    v2_row = db.get(ProductVariantModel, uuid.UUID(v2["id"]))
+    assert v2_row is not None
+    assert v2_row.active is False
 
-    # Reference v1 in an order_item -> delete must be blocked with 409
+    # Reference v1 in an order_item -> soft-deactivate still succeeds (204) preserving order history
     order = Order(
         user_id=admin.id,
         shipping_address_snapshot={"zip_code": "01001-000", "city": "Sao Paulo"},
@@ -236,8 +240,12 @@ def test_full_catalog_crud_and_constraints(client: TestClient, db: Session) -> N
     )
     db.commit()
 
-    del_v1_blocked = client.delete(f"/api/v1/admin/variants/{v1['id']}")
-    assert del_v1_blocked.status_code == 409
+    del_v1 = client.delete(f"/api/v1/admin/variants/{v1['id']}")
+    assert del_v1.status_code == 204
+    db.expire_all()
+    v1_row = db.get(ProductVariantModel, uuid.UUID(v1["id"]))
+    assert v1_row is not None
+    assert v1_row.active is False
 
     # Deactivate product (soft delete) -> hidden from public catalog
     del_prod = client.delete(f"/api/v1/admin/products/{product_id}")

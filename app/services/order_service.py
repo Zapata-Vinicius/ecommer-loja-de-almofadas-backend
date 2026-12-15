@@ -245,6 +245,7 @@ def create_order_with_idempotency(
         if (
             pair is None
             or pair[0].product_id != item.product_id
+            or pair[0].active is not True
             or pair[1].active is not True
         ):
             raise _unprocessable(
@@ -308,6 +309,7 @@ def create_order_with_idempotency(
             if (
                 pair is None
                 or pair[0].product_id != item.product_id
+                or pair[0].active is not True
                 or pair[1].active is not True
             ):
                 raise _unprocessable(

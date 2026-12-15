@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -7,6 +8,7 @@ from app.core.config import settings
 
 MULTIPART_OVERHEAD_BYTES = 262_144  # 256 KiB for multipart boundaries and form fields
 UPLOAD_PRINTS_PATH = "/api/v1/uploads/prints"
+ADMIN_PRODUCT_IMAGES_PATH_RE = re.compile(r"^/api/v1/admin/products/[^/]+/images$")
 
 
 class _RequestBodyTooLargeError(Exception):
@@ -50,11 +52,14 @@ class UploadBodyLimitMiddleware:
     def max_body_bytes(self) -> int:
         return settings.upload_max_size_bytes + self.overhead_bytes
 
+    def _is_protected_path(self, path: str) -> bool:
+        return path == self.protected_path or bool(ADMIN_PRODUCT_IMAGES_PATH_RE.match(path))
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
             scope["type"] != "http"
             or scope.get("method", "").upper() != "POST"
-            or scope.get("path") != self.protected_path
+            or not self._is_protected_path(scope.get("path", ""))
         ):
             await self.app(scope, receive, send)
             return

@@ -27,7 +27,7 @@ def clean_database() -> Generator[None, None, None]:
             text(
                 "TRUNCATE TABLE "
                 "idempotency_keys, shipments_and_invoices, order_items, orders, "
-                "product_variants, products, addresses, users "
+                "product_images, product_variants, products, addresses, users "
                 "RESTART IDENTITY CASCADE"
             )
         )

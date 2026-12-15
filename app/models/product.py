@@ -1,3 +1,4 @@
+from datetime import datetime
 import enum
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -5,11 +6,14 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    DateTime,
     Enum as SAEnum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
+    func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -72,6 +76,11 @@ class Product(Base):
     variants: Mapped[list["ProductVariant"]] = relationship(
         back_populates="product", cascade="all, delete-orphan"
     )
+    images: Mapped[list["ProductImage"]] = relationship(
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="ProductImage.is_primary.desc(), ProductImage.position.asc(), ProductImage.created_at.asc()",
+    )
 
 
 class ProductVariant(Base):
@@ -100,6 +109,46 @@ class ProductVariant(Base):
     height_cm: Mapped[int] = mapped_column(Integer, nullable=False)
     width_cm: Mapped[int] = mapped_column(Integer, nullable=False)
     length_cm: Mapped[int] = mapped_column(Integer, nullable=False)
+    active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
 
     product: Mapped["Product"] = relationship(back_populates="variants")
     order_items: Mapped[list["OrderItem"]] = relationship(back_populates="variant")
+
+
+class ProductImage(Base):
+    __tablename__ = "product_images"
+    __table_args__ = (
+        CheckConstraint("position >= 0", name="position_non_negative"),
+        Index(
+            "uq_product_images_primary_per_product",
+            "product_id",
+            unique=True,
+            postgresql_where=text("is_primary = true"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    product_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("products.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    file_key: Mapped[str] = mapped_column(String(500), unique=True, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    alt_text: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    is_primary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    product: Mapped["Product"] = relationship(back_populates="images")
