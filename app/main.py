@@ -19,7 +19,12 @@ app = FastAPI(title=settings.app_name)
 
 origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
 if not settings.is_production:
-    origins += ["http://localhost:3000", "http://127.0.0.1:3000"]
+    origins += [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+    ]
 app.add_middleware(UploadBodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
