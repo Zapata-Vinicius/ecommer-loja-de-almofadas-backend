@@ -1,4 +1,5 @@
 from app.models.address import Address
+from app.models.collection import Collection, CollectionMedia, CollectionProduct
 from app.models.idempotency_key import IdempotencyKey
 from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
 from app.models.product import (
@@ -13,6 +14,9 @@ from app.models.user import User, UserRole
 
 __all__ = [
     "Address",
+    "Collection",
+    "CollectionMedia",
+    "CollectionProduct",
     "FulfillmentStatus",
     "IdempotencyKey",
     "LabelStatus",

@@ -3,9 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import (
     addresses,
+    admin_collections,
     admin_orders,
     admin_products,
     auth,
+    collections,
     dev_payments,
     orders,
     products,
@@ -31,7 +33,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key"],
     expose_headers=["Idempotency-Replayed"],
 )
@@ -39,11 +41,13 @@ app.add_middleware(
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(addresses.router, prefix="/api/v1")
 app.include_router(products.router, prefix="/api/v1")
+app.include_router(collections.router, prefix="/api/v1")
 app.include_router(uploads.router, prefix="/api/v1")
 app.include_router(shipping.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
 app.include_router(admin_orders.router, prefix="/api/v1")
 app.include_router(admin_products.router, prefix="/api/v1")
+app.include_router(admin_collections.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
 if settings.payment_provider == "mock" and not settings.is_production:
     app.include_router(dev_payments.router, prefix="/api/v1")

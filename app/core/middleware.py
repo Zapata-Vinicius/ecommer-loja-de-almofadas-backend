@@ -9,6 +9,9 @@ from app.core.config import settings
 MULTIPART_OVERHEAD_BYTES = 262_144  # 256 KiB for multipart boundaries and form fields
 UPLOAD_PRINTS_PATH = "/api/v1/uploads/prints"
 ADMIN_PRODUCT_IMAGES_PATH_RE = re.compile(r"^/api/v1/admin/products/[^/]+/images$")
+ADMIN_COLLECTION_MEDIA_PATH_RE = re.compile(
+    r"^/api/v1/admin/collections/[^/]+/media$"
+)
 
 
 class _RequestBodyTooLargeError(Exception):
@@ -53,7 +56,11 @@ class UploadBodyLimitMiddleware:
         return settings.upload_max_size_bytes + self.overhead_bytes
 
     def _is_protected_path(self, path: str) -> bool:
-        return path == self.protected_path or bool(ADMIN_PRODUCT_IMAGES_PATH_RE.match(path))
+        return (
+            path == self.protected_path
+            or bool(ADMIN_PRODUCT_IMAGES_PATH_RE.match(path))
+            or bool(ADMIN_COLLECTION_MEDIA_PATH_RE.match(path))
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (

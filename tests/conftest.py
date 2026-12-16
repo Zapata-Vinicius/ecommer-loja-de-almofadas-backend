@@ -26,6 +26,7 @@ def clean_database() -> Generator[None, None, None]:
         conn.execute(
             text(
                 "TRUNCATE TABLE "
+                "collection_media, collection_products, collections, "
                 "idempotency_keys, shipments_and_invoices, order_items, orders, "
                 "product_images, product_variants, products, addresses, users "
                 "RESTART IDENTITY CASCADE"
