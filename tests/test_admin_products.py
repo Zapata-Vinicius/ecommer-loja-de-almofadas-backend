@@ -460,12 +460,14 @@ def test_product_images_upload_primary_serving_and_delete(
     assert [i["id"] for i in pub["images"]] == [img3["id"], img2["id"], img1["id"]]
     assert pub["images"][0]["url"] == f"/api/v1/products/{product_id}/images/{img3['id']}"
 
-    # Serving público: Cache-Control imutável + nosniff
+    # Serving público: Cache-Control no-cache + ETag + nosniff
     pub_img_resp = client.get(pub["images"][0]["url"])
     assert pub_img_resp.status_code == 200
     assert pub_img_resp.content == webp_bytes
     assert pub_img_resp.headers["content-type"] == "image/webp"
-    assert pub_img_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
+    assert pub_img_resp.headers["cache-control"] == "public, no-cache"
+    assert pub_img_resp.headers["etag"] == f'"{img3["id"]}"'
+    assert pub_img_resp.headers["content-disposition"] == "inline"
     assert pub_img_resp.headers["x-content-type-options"] == "nosniff"
 
     # Pré-visualização admin: Cache-Control no-store + nosniff
@@ -506,6 +508,102 @@ def test_product_images_upload_primary_serving_and_delete(
     )
     assert promoted is not None
     assert str(promoted.id) == img2["id"]
+
+
+def test_catalog_images_follow_variant_visibility(
+    client: TestClient, db: Session, tmp_storage: LocalStorageAdapter
+) -> None:
+    _login_as_admin(client, db)
+    product = client.post(
+        "/api/v1/admin/products", json={**BASE_PRODUCT, "variants": [BASE_VARIANT]}
+    ).json()
+    other_product = client.post(
+        "/api/v1/admin/products",
+        json={
+            **BASE_PRODUCT,
+            "slug": "outra-almofada",
+            "variants": [{**BASE_VARIANT, "sku": "OUTRA-ALMOFADA"}],
+        },
+    ).json()
+    variant_id = product["variants"][0]["id"]
+    upload_url = f"/api/v1/admin/products/{product['id']}/images"
+    files = {"file": ("almofada.png", _make_image_bytes(), "image/png")}
+
+    # variant_id pertencente a outro produto -> 404 variant_not_found sem gravar no storage
+    other_var_resp = client.post(
+        upload_url,
+        files=files,
+        data={"variant_id": other_product["variants"][0]["id"]},
+    )
+    assert other_var_resp.status_code == 404
+    assert other_var_resp.json()["detail"]["code"] == "variant_not_found"
+
+    # variant_id inexistente -> 404 variant_not_found sem gravar no storage
+    missing_var_resp = client.post(
+        upload_url,
+        files=files,
+        data={"variant_id": str(uuid.uuid4())},
+    )
+    assert missing_var_resp.status_code == 404
+    assert missing_var_resp.json()["detail"]["code"] == "variant_not_found"
+    saved_files_before = [p for p in tmp_storage.base_dir.rglob("*") if p.is_file()]
+    assert saved_files_before == []
+
+    # Upload geral (variant_id=None) e vinculado à variante ativa
+    general = client.post(upload_url, files=files)
+    linked = client.post(upload_url, files=files, data={"variant_id": variant_id})
+    assert general.status_code == linked.status_code == 201
+    assert general.json()["variant_id"] is None
+    assert linked.json()["variant_id"] == variant_id
+
+    # Admin retorna ambas com variant_id preenchido corretamente
+    admin_detail = client.get(f"/api/v1/admin/products/{product['id']}").json()
+    assert [img["variant_id"] for img in admin_detail["images"]] == [None, variant_id]
+
+    # Catálogo público (GET /products e GET /products/{slug}) retorna ambas
+    public_list = client.get("/api/v1/products").json()
+    listed_product = next(p for p in public_list if p["id"] == product["id"])
+    assert [img["variant_id"] for img in listed_product["images"]] == [None, variant_id]
+
+    detail_url = f"/api/v1/products/{product['slug']}"
+    images = client.get(detail_url).json()["images"]
+    assert [image["variant_id"] for image in images] == [None, variant_id]
+    public_photo = images[1]["url"]
+    assert client.get(public_photo).content == files["file"][1]
+
+    # Desativa a variante via PATCH -> foto vinculada some do catálogo público e retorna 404 no endpoint público
+    deact = client.patch(
+        f"/api/v1/admin/products/{product['id']}/variants/{variant_id}",
+        json={"active": False},
+    )
+    assert deact.status_code == 200
+    assert deact.json()["active"] is False
+
+    public_list_after = client.get("/api/v1/products").json()
+    listed_after = next(p for p in public_list_after if p["id"] == product["id"])
+    assert [img["id"] for img in listed_after["images"]] == [general.json()["id"]]
+    assert [image["id"] for image in client.get(detail_url).json()["images"]] == [
+        general.json()["id"]
+    ]
+    assert client.get(public_photo).status_code == 404
+
+    # Permanece acessível no endpoint admin com Cache-Control: no-store
+    admin_photo_resp = client.get(linked.json()["url"])
+    assert admin_photo_resp.status_code == 200
+    assert admin_photo_resp.headers.get("cache-control") == "no-store"
+
+    # Admin pode subir imagem vinculada a uma variante inativa (ex.: preparando cor antes de publicar)
+    inactive_upload = client.post(
+        upload_url,
+        files=files,
+        data={"variant_id": variant_id, "alt_text": "Prévia cor nova"},
+    )
+    assert inactive_upload.status_code == 201
+    assert inactive_upload.json()["variant_id"] == variant_id
+    assert client.get(inactive_upload.json()["url"]).status_code == 200
+    assert [image["id"] for image in client.get(detail_url).json()["images"]] == [
+        general.json()["id"]
+    ]
 
 
 def test_image_upload_rejects_invalid_format_and_oversized_payload(
@@ -620,7 +718,11 @@ def test_catalog_public_base_url_override(
 
     monkeypatch.setattr(settings, "catalog_public_base_url", "https://cdn.loja.com.br/")
     pub = client.get(f"/api/v1/products/{prod['slug']}").json()
-    assert pub["images"][0]["url"] == f"https://cdn.loja.com.br/{img_row.file_key}"
+    assert (
+        pub["images"][0]["url"]
+        == f"https://cdn.loja.com.br/api/v1/products/{product_id}/images/{img_row.id}"
+    )
+    assert img_row.file_key not in pub["images"][0]["url"]
 
 
 def test_delete_variant_soft_deactivates_instead_of_hard_delete(
@@ -841,3 +943,156 @@ def test_delete_image_commit_failure_skips_restore_when_deleted_concurrently(
     assert not tmp_storage.exists(file_key)
     db.expire_all()
     assert db.get(ProductImage, uuid.UUID(image_id)) is None
+
+
+def test_upload_image_does_not_call_storage_save_when_variant_invalid_or_removed_before_lock(
+    client: TestClient,
+    db: Session,
+    tmp_storage: LocalStorageAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.db.session import SessionLocal
+
+    _login_as_admin(client, db)
+    prod = client.post(
+        "/api/v1/admin/products",
+        json={**BASE_PRODUCT, "variants": [BASE_VARIANT]},
+    ).json()
+    product_id = prod["id"]
+    variant_id = prod["variants"][0]["id"]
+    upload_url = f"/api/v1/admin/products/{product_id}/images"
+    png_bytes = _make_image_bytes("PNG")
+
+    save_calls: list[str] = []
+    original_save = tmp_storage.save
+
+    def _spy_save(file_key: str, data: bytes, content_type: str) -> str:
+        save_calls.append(file_key)
+        return original_save(file_key, data, content_type)
+
+    monkeypatch.setattr(tmp_storage, "save", _spy_save)
+
+    # 1) variant_id inválido -> 404 variant_not_found sem chamar storage.save
+    invalid_resp = client.post(
+        upload_url,
+        files={"file": ("capa.png", png_bytes, "image/png")},
+        data={"variant_id": str(uuid.uuid4())},
+    )
+    assert invalid_resp.status_code == 404
+    assert invalid_resp.json()["detail"]["code"] == "variant_not_found"
+    assert save_calls == []
+
+    # 2) variant_id existe no fast-fail, mas é removida concorrentemente antes do lock -> 404 sem chamar storage.save
+    original_validate = admin_product_service.validate_image_payload
+
+    def _validate_and_remove_variant(data: bytes, filename: str | None):
+        spec = original_validate(data, filename)
+        with SessionLocal() as concurrent_db:
+            variant_row = concurrent_db.get(ProductVariant, uuid.UUID(variant_id))
+            if variant_row is not None:
+                concurrent_db.delete(variant_row)
+                concurrent_db.commit()
+        return spec
+
+    monkeypatch.setattr(
+        admin_product_service,
+        "validate_image_payload",
+        _validate_and_remove_variant,
+    )
+
+    race_resp = client.post(
+        upload_url,
+        files={"file": ("capa.png", png_bytes, "image/png")},
+        data={"variant_id": variant_id},
+    )
+    assert race_resp.status_code == 404
+    assert race_resp.json()["detail"]["code"] == "variant_not_found"
+    assert save_calls == []
+    assert [p for p in tmp_storage.base_dir.rglob("*") if p.is_file()] == []
+
+
+def test_public_product_image_etag_revalidation_and_deactivation(
+    client: TestClient,
+    db: Session,
+    tmp_storage: LocalStorageAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _login_as_admin(client, db)
+    prod = client.post(
+        "/api/v1/admin/products",
+        json={**BASE_PRODUCT, "variants": [BASE_VARIANT]},
+    ).json()
+    product_id = prod["id"]
+    variant_id = prod["variants"][0]["id"]
+    upload_url = f"/api/v1/admin/products/{product_id}/images"
+    png_bytes = _make_image_bytes("PNG")
+
+    general = client.post(
+        upload_url,
+        files={"file": ("geral.png", png_bytes, "image/png")},
+    ).json()
+    linked = client.post(
+        upload_url,
+        files={"file": ("variante.png", png_bytes, "image/png")},
+        data={"variant_id": variant_id},
+    ).json()
+
+    general_url = f"/api/v1/products/{product_id}/images/{general['id']}"
+    linked_url = f"/api/v1/products/{product_id}/images/{linked['id']}"
+
+    read_calls: list[str] = []
+    original_read = tmp_storage.read
+
+    def _spy_read(file_key: str) -> bytes:
+        read_calls.append(file_key)
+        return original_read(file_key)
+
+    monkeypatch.setattr(tmp_storage, "read", _spy_read)
+
+    # 1) GET sem If-None-Match -> 200 com Cache-Control: public, no-cache e ETag
+    resp_linked = client.get(linked_url)
+    assert resp_linked.status_code == 200
+    assert resp_linked.content == png_bytes
+    assert resp_linked.headers["cache-control"] == "public, no-cache"
+    assert resp_linked.headers["x-content-type-options"] == "nosniff"
+    assert resp_linked.headers["content-disposition"] == "inline"
+    linked_etag = resp_linked.headers["etag"]
+    assert linked_etag == f'"{linked["id"]}"'
+    assert len(read_calls) == 1
+
+    # 2) GET com If-None-Match enquanto ativo -> 304 Not Modified sem ler storage
+    not_modified = client.get(linked_url, headers={"If-None-Match": linked_etag})
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+    assert not_modified.headers["etag"] == linked_etag
+    assert not_modified.headers["cache-control"] == "public, no-cache"
+    assert len(read_calls) == 1
+
+    # 3) Desativa a variante vinculada -> 404 mesmo enviando If-None-Match
+    deact_var = client.patch(
+        f"/api/v1/admin/products/{product_id}/variants/{variant_id}",
+        json={"active": False},
+    )
+    assert deact_var.status_code == 200
+
+    blocked_var = client.get(linked_url, headers={"If-None-Match": linked_etag})
+    assert blocked_var.status_code == 404
+    assert len(read_calls) == 1
+
+    # Imagem geral ainda ativa responde 304 com If-None-Match
+    general_etag = f'"{general["id"]}"'
+    general_304 = client.get(general_url, headers={"If-None-Match": general_etag})
+    assert general_304.status_code == 304
+    assert general_304.headers["etag"] == general_etag
+    assert general_304.headers["cache-control"] == "public, no-cache"
+
+    # 4) Desativa o produto -> imagem geral também retorna 404 mesmo com If-None-Match
+    deact_prod = client.patch(
+        f"/api/v1/admin/products/{product_id}",
+        json={"active": False},
+    )
+    assert deact_prod.status_code == 200
+
+    blocked_prod = client.get(general_url, headers={"If-None-Match": general_etag})
+    assert blocked_prod.status_code == 404
+    assert len(read_calls) == 1

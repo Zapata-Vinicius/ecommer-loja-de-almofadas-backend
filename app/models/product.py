@@ -9,10 +9,12 @@ from sqlalchemy import (
     DateTime,
     Enum as SAEnum,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -90,6 +92,9 @@ class ProductVariant(Base):
         CheckConstraint(
             "stock_qty IS NULL OR stock_qty >= 0", name="stock_qty_non_negative"
         ),
+        UniqueConstraint(
+            "id", "product_id", name="uq_product_variants_id_product_id"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -121,6 +126,12 @@ class ProductImage(Base):
     __tablename__ = "product_images"
     __table_args__ = (
         CheckConstraint("position >= 0", name="position_non_negative"),
+        ForeignKeyConstraint(
+            ["variant_id", "product_id"],
+            ["product_variants.id", "product_variants.product_id"],
+            name="fk_product_images_variant_id_product_id",
+            ondelete="CASCADE",
+        ),
         Index(
             "uq_product_images_primary_per_product",
             "product_id",
@@ -136,6 +147,11 @@ class ProductImage(Base):
         UUID(as_uuid=True),
         ForeignKey("products.id", ondelete="CASCADE"),
         nullable=False,
+        index=True,
+    )
+    variant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
         index=True,
     )
     file_key: Mapped[str] = mapped_column(String(500), unique=True, nullable=False)

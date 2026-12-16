@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -51,26 +51,55 @@ def get_active_product_by_slug(
     )
 
 
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for raw_tag in if_none_match.split(","):
+        tag = raw_tag.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag == etag:
+            return True
+    return False
+
+
 @router.get("/products/{product_id}/images/{image_id}")
 def get_public_product_image(
     product_id: uuid.UUID,
     image_id: uuid.UUID,
+    if_none_match: str | None = Header(default=None),
     db: Session = Depends(get_db),
     storage: StorageAdapter = Depends(get_storage_adapter_dep),
 ) -> Response:
-    data, content_type = admin_product_service.read_product_image_bytes(
+    image, validated_key = admin_product_service.resolve_product_image(
         db,
         product_id=product_id,
         image_id=image_id,
-        storage=storage,
         require_active_product=True,
+    )
+    etag = f'"{image.id}"'
+    if _etag_matches(if_none_match, etag):
+        return Response(
+            status_code=status.HTTP_304_NOT_MODIFIED,
+            headers={
+                "Cache-Control": "public, no-cache",
+                "ETag": etag,
+            },
+        )
+
+    data = admin_product_service.read_product_image_storage(
+        storage,
+        file_key=validated_key,
     )
     return Response(
         content=data,
-        media_type=content_type,
+        media_type=image.content_type,
         headers={
             "Content-Disposition": "inline",
-            "Cache-Control": "public, max-age=31536000, immutable",
+            "Cache-Control": "public, no-cache",
+            "ETag": etag,
             "X-Content-Type-Options": "nosniff",
         },
     )

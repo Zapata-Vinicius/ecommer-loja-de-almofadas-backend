@@ -176,6 +176,7 @@ async def upload_product_image(
     alt_text: str | None = Form(default=None, max_length=255),
     position: int = Form(default=0, ge=0),
     is_primary: bool = Form(default=False),
+    variant_id: uuid.UUID | None = Form(default=None),
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
     storage: StorageAdapter = Depends(get_storage_adapter_dep),
@@ -188,6 +189,7 @@ async def upload_product_image(
         alt_text=alt_text,
         position=position,
         is_primary=is_primary,
+        variant_id=variant_id,
     )
 
 

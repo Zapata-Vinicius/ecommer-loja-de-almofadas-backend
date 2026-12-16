@@ -309,12 +309,24 @@ async def upload_product_image(
     alt_text: str | None = None,
     position: int = 0,
     is_primary: bool = False,
+    variant_id: uuid.UUID | None = None,
     max_size_bytes: int | None = None,
 ) -> ProductImageResponse:
     # Fast-fail antes de ler o stream se o produto não existe.
     exists = db.scalar(select(Product.id).where(Product.id == product_id))
     if exists is None:
         raise _error(status.HTTP_404_NOT_FOUND, "product_not_found", "Product not found")
+
+    if variant_id is not None and db.scalar(
+        select(ProductVariant.id).where(
+            ProductVariant.id == variant_id, ProductVariant.product_id == product_id
+        )
+    ) is None:
+        raise _error(
+            status.HTTP_404_NOT_FOUND,
+            "variant_not_found",
+            "Variant not found",
+        )
 
     limit = max_size_bytes if max_size_bytes is not None else settings.upload_max_size_bytes
     data = await read_upload_bounded(file, limit)
@@ -324,23 +336,10 @@ async def upload_product_image(
     if normalized_alt == "":
         normalized_alt = None
 
-    file_key = f"{_catalog_prefix(product_id)}{uuid.uuid4()}.{spec.canonical_ext}"
-    try:
-        saved_key = storage.save(
-            file_key=file_key,
-            data=data,
-            content_type=spec.content_type,
-        )
-    except StorageError as exc:
-        raise _error(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "storage_unavailable",
-            "Storage temporarily unavailable",
-        ) from exc
-
+    saved_key: str | None = None
     committed = False
     try:
-        # Lock na linha do produto serializa alternância de is_primary contra race conditions.
+        # Lock na linha do produto serializa validações e alternância de is_primary contra race conditions.
         locked_product = db.scalar(
             select(Product).where(Product.id == product_id).with_for_update()
         )
@@ -348,6 +347,34 @@ async def upload_product_image(
             raise _error(
                 status.HTTP_404_NOT_FOUND, "product_not_found", "Product not found"
             )
+
+        if variant_id is not None:
+            variant_exists = db.scalar(
+                select(ProductVariant.id).where(
+                    ProductVariant.id == variant_id,
+                    ProductVariant.product_id == product_id,
+                )
+            )
+            if variant_exists is None:
+                raise _error(
+                    status.HTTP_404_NOT_FOUND,
+                    "variant_not_found",
+                    "Variant not found",
+                )
+
+        file_key = f"{_catalog_prefix(product_id)}{uuid.uuid4()}.{spec.canonical_ext}"
+        try:
+            saved_key = storage.save(
+                file_key=file_key,
+                data=data,
+                content_type=spec.content_type,
+            )
+        except StorageError as exc:
+            raise _error(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "Storage temporarily unavailable",
+            ) from exc
 
         has_primary = (
             db.scalar(
@@ -375,6 +402,7 @@ async def upload_product_image(
 
         image = ProductImage(
             product_id=product_id,
+            variant_id=variant_id,
             file_key=saved_key,
             content_type=spec.content_type,
             alt_text=normalized_alt,
@@ -388,13 +416,14 @@ async def upload_product_image(
     except Exception:
         if not committed:
             db.rollback()
-            try:
-                storage.delete(saved_key)
-            except StorageError:
-                logger.warning(
-                    "Failed to clean up orphaned catalog image %s after DB error",
-                    saved_key,
-                )
+            if saved_key is not None:
+                try:
+                    storage.delete(saved_key)
+                except StorageError:
+                    logger.warning(
+                        "Failed to clean up orphaned catalog image %s after DB error",
+                        saved_key,
+                    )
         raise
 
     return ProductImageResponse.from_model(image, for_admin=True)
@@ -525,14 +554,13 @@ def delete_product_image(
         raise
 
 
-def read_product_image_bytes(
+def resolve_product_image(
     db: Session,
     *,
     product_id: uuid.UUID,
     image_id: uuid.UUID,
-    storage: StorageAdapter,
     require_active_product: bool,
-) -> tuple[bytes, str]:
+) -> tuple[ProductImage, str]:
     stmt = (
         select(ProductImage)
         .join(Product, Product.id == ProductImage.product_id)
@@ -542,7 +570,19 @@ def read_product_image_bytes(
         )
     )
     if require_active_product:
-        stmt = stmt.where(Product.active.is_(True))
+        active_image_variant = (
+            select(ProductVariant.id)
+            .where(
+                ProductVariant.id == ProductImage.variant_id,
+                ProductVariant.product_id == product_id,
+                ProductVariant.active.is_(True),
+            )
+            .exists()
+        )
+        stmt = stmt.where(
+            Product.active.is_(True),
+            or_(ProductImage.variant_id.is_(None), active_image_variant),
+        )
 
     image = db.scalar(stmt)
     if image is None:
@@ -569,8 +609,16 @@ def read_product_image_bytes(
             "Product image not found",
         )
 
+    return image, validated_key
+
+
+def read_product_image_storage(
+    storage: StorageAdapter,
+    *,
+    file_key: str,
+) -> bytes:
     try:
-        data = storage.read(validated_key)
+        return storage.read(file_key)
     except StorageObjectNotFoundError as exc:
         raise _error(
             status.HTTP_404_NOT_FOUND,
@@ -584,4 +632,20 @@ def read_product_image_bytes(
             "Storage temporarily unavailable",
         ) from exc
 
+
+def read_product_image_bytes(
+    db: Session,
+    *,
+    product_id: uuid.UUID,
+    image_id: uuid.UUID,
+    storage: StorageAdapter,
+    require_active_product: bool,
+) -> tuple[bytes, str]:
+    image, validated_key = resolve_product_image(
+        db,
+        product_id=product_id,
+        image_id=image_id,
+        require_active_product=require_active_product,
+    )
+    data = read_product_image_storage(storage, file_key=validated_key)
     return data, image.content_type

@@ -36,12 +36,13 @@ def _normalize_non_empty(value: str, field_name: str) -> str:
 def resolve_catalog_image_url(
     image: ProductImage, *, for_admin: bool = False
 ) -> str:
-    base_url = settings.catalog_public_base_url.strip().rstrip("/")
-    if base_url and not for_admin:
-        return f"{base_url}/{image.file_key}"
     if for_admin:
         return f"/api/v1/admin/products/{image.product_id}/images/{image.id}"
-    return f"/api/v1/products/{image.product_id}/images/{image.id}"
+    public_path = f"/api/v1/products/{image.product_id}/images/{image.id}"
+    base_url = settings.catalog_public_base_url.strip().rstrip("/")
+    if base_url:
+        return f"{base_url}{public_path}"
+    return public_path
 
 
 class PartialUpdate(BaseModel):
@@ -129,6 +130,7 @@ class ProductImageResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    variant_id: uuid.UUID | None = None
     url: str
     alt_text: str | None
     position: int
@@ -140,6 +142,7 @@ class ProductImageResponse(BaseModel):
     ) -> "ProductImageResponse":
         return cls(
             id=image.id,
+            variant_id=image.variant_id,
             url=resolve_catalog_image_url(image, for_admin=for_admin),
             alt_text=image.alt_text,
             position=image.position,
@@ -225,8 +228,13 @@ class ProductResponse(BaseModel):
             if include_inactive_variants
             else [v for v in product.variants if v.active]
         )
+        variant_ids = {variant.id for variant in variants}
         sorted_images = sorted(
-            product.images,
+            (
+                image
+                for image in product.images
+                if for_admin or image.variant_id is None or image.variant_id in variant_ids
+            ),
             key=lambda img: (not img.is_primary, img.position, img.created_at),
         )
         return cls(
