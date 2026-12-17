@@ -24,7 +24,8 @@ def get_current_user(
     try:
         payload = decode_access_token(token)
         sub = payload.get("sub")
-        if not sub:
+        tv = payload.get("tv")
+        if not sub or type(tv) is not int:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication token",
@@ -37,10 +38,10 @@ def get_current_user(
         )
 
     user = db.get(User, user_id)
-    if user is None:
+    if user is None or not user.is_active or tv != user.token_version:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
+            detail="Invalid or revoked authentication token",
         )
     return user
 
@@ -50,6 +51,18 @@ def require_admin(current_user: User = Depends(get_current_user)) -> User:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin privileges required",
+        )
+    return current_user
+
+
+def require_primary_admin(current_user: User = Depends(get_current_user)) -> User:
+    if current_user.role != UserRole.ADMIN or not current_user.is_primary_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "primary_admin_required",
+                "message": "Primary admin privileges required",
+            },
         )
     return current_user
 

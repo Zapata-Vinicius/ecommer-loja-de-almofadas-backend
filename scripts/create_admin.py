@@ -46,6 +46,7 @@ def create_admin_user(
     password: str,
     cpf_cnpj: str,
     phone: str,
+    is_primary_admin: bool = True,
 ) -> User:
     normalized_email = email.strip().lower()
     existing = db.scalar(select(User).where(func.lower(func.btrim(User.email)) == normalized_email))
@@ -63,6 +64,8 @@ def create_admin_user(
         cpf_cnpj=document,
         phone=phone.strip(),
         role=UserRole.ADMIN,
+        is_active=True,
+        is_primary_admin=is_primary_admin,
     )
     db.add(admin)
     db.commit()

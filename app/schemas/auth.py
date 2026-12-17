@@ -32,6 +32,20 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password_not_blank(cls, value: str) -> str:
+        if len(value.strip()) < 8:
+            raise ValueError("A nova senha deve ter pelo menos 8 caracteres não-em-branco.")
+        return value
+
+
 class UserPublic(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -39,3 +53,4 @@ class UserPublic(BaseModel):
     name: str
     email: EmailStr
     role: UserRole
+    is_primary_admin: bool

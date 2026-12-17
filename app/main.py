@@ -6,6 +6,7 @@ from app.api.routes import (
     admin_collections,
     admin_orders,
     admin_products,
+    admin_team,
     auth,
     collections,
     dev_payments,
@@ -48,6 +49,7 @@ app.include_router(orders.router, prefix="/api/v1")
 app.include_router(admin_orders.router, prefix="/api/v1")
 app.include_router(admin_products.router, prefix="/api/v1")
 app.include_router(admin_collections.router, prefix="/api/v1")
+app.include_router(admin_team.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
 if settings.payment_provider == "mock" and not settings.is_production:
     app.include_router(dev_payments.router, prefix="/api/v1")

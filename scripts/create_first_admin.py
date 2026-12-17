@@ -40,9 +40,18 @@ def main() -> None:
                 raise SystemExit("Já existe uma conta com esse e-mail; nenhuma conta foi alterada.")
             if db.scalar(select(User.id).where(func.regexp_replace(User.cpf_cnpj, '[^0-9]', '', 'g') == payload.cpf_cnpj)):
                 raise SystemExit("CPF ou CNPJ já cadastrado; nenhuma conta foi criada.")
-            db.add(User(name=payload.name, email=str(payload.email).lower(),
-                        cpf_cnpj=payload.cpf_cnpj, phone=payload.phone,
-                        password_hash=hash_password(payload.password), role=UserRole.ADMIN))
+            db.add(
+                User(
+                    name=payload.name,
+                    email=str(payload.email).lower(),
+                    cpf_cnpj=payload.cpf_cnpj,
+                    phone=payload.phone,
+                    password_hash=hash_password(payload.password),
+                    role=UserRole.ADMIN,
+                    is_active=True,
+                    is_primary_admin=True,
+                )
+            )
     except SQLAlchemyError:
         raise SystemExit("Erro ao acessar o banco. Confira a conexão e execute as migrações.") from None
     print(f"Administrador criado: {payload.email}")

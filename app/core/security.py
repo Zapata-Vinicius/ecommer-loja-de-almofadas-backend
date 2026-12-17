@@ -22,6 +22,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 def create_access_token(
     user_id: uuid.UUID,
     role: str,
+    token_version: int = 1,
     expires_delta: timedelta | None = None,
 ) -> str:
     now = datetime.now(UTC)
@@ -29,6 +30,7 @@ def create_access_token(
     payload: dict[str, Any] = {
         "sub": str(user_id),
         "role": role,
+        "tv": token_version,
         "iat": now,
         "exp": expire,
     }
