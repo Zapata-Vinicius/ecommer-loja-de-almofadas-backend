@@ -1,5 +1,8 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.routes import (
     addresses,
@@ -17,22 +20,22 @@ from app.api.routes import (
     webhooks,
 )
 from app.core.config import settings
+from app.core.csrf import CSRFMiddleware, allowed_origins
 from app.core.middleware import UploadBodyLimitMiddleware
+from app.db.session import engine
 
-app = FastAPI(title=settings.app_name)
+app = FastAPI(
+    title=settings.app_name,
+    docs_url="/docs" if settings.enable_api_docs else None,
+    redoc_url="/redoc" if settings.enable_api_docs else None,
+    openapi_url="/openapi.json" if settings.enable_api_docs else None,
+)
 
-origins = [origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()]
-if not settings.is_production:
-    origins += [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-    ]
 app.add_middleware(UploadBodyLimitMiddleware)
+app.add_middleware(CSRFMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=allowed_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key"],
@@ -55,6 +58,14 @@ if settings.payment_provider == "mock" and not settings.is_production:
     app.include_router(dev_payments.router, prefix="/api/v1")
 
 
-@app.get("/health", tags=["health"])
-def health_check() -> dict[str, str]:
-    return {"status": "ok"}
+@app.get("/health", tags=["health"], response_model=dict[str, str])
+def health_check() -> dict[str, str] | JSONResponse:
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except SQLAlchemyError:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "database": "error", "storage": settings.storage_backend},
+        )
+    return {"status": "ok", "database": "ok", "storage": settings.storage_backend}

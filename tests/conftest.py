@@ -5,6 +5,7 @@ import secrets
 # `Settings()` é instanciado no import. TestClient usa http://, então o
 # cookie precisa de Secure=false (permitido apenas em APP_ENV=test/development).
 os.environ["APP_ENV"] = "test"
+os.environ["ENVIRONMENT"] = "development"
 os.environ["COOKIE_SECURE"] = "false"
 os.environ["JWT_SECRET_KEY"] = secrets.token_urlsafe(64)
 

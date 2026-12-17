@@ -3,7 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, Response, status
 from sqlalchemy.orm import Session
 
-from app.api.routes.products import _etag_matches
+from app.api.routes.products import _etag_matches, redirect_catalog_media
 from app.db.session import get_db
 from app.schemas.collection import (
     PublicCollectionDetailResponse,
@@ -44,6 +44,8 @@ def get_public_collection_media(
         media_id=media_id,
         require_public_visibility=True,
     )
+    if redirect := redirect_catalog_media(validated_key):
+        return redirect
     etag = f'"{media.id}"'
     if _etag_matches(if_none_match, etag):
         return Response(

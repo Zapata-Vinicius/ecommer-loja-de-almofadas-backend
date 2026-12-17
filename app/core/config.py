@@ -1,7 +1,10 @@
-from typing import Literal
+import json
+import re
+from typing import Annotated, Literal
+from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Ambientes em que configurações relaxadas (cookie sem Secure) são aceitas.
 # Qualquer outro valor de APP_ENV (inclusive erros de digitação) é tratado
@@ -49,6 +52,7 @@ def _validate_production_secret(
 class Settings(BaseSettings):
     app_name: str = "Ecommerce Almofadas API"
     app_env: str = "production"
+    environment: Literal["development", "test", "staging", "production"] | None = None
     database_url: str = (
         "postgresql+psycopg://postgres:postgres@localhost:5433/ecommerce_almofadas"
     )
@@ -59,20 +63,26 @@ class Settings(BaseSettings):
     jwt_expire_hours: int = Field(default=24, gt=0)
 
     cookie_name: str = "access_token"
-    # Seguro por padrão; só pode ser desligado explicitamente em dev/test.
-    cookie_secure: bool = True
+    cookie_secure: bool = Field(default_factory=lambda values: (
+        values.get("environment") or values["app_env"]
+    ).strip().lower() not in NON_PRODUCTION_ENVS)
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
-    # Origens explícitas separadas por vírgula; em produção não há padrão.
-    cors_origins: str = ""
+    cookie_domain: str | None = None
+    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    enable_api_docs: bool = Field(default_factory=lambda values: (
+        values.get("environment") or values["app_env"]
+    ).strip().lower() in NON_PRODUCTION_ENVS)
 
     # Object Storage (arquivos nunca ficam em BLOB no PostgreSQL)
     storage_backend: Literal["local", "r2"] = "local"
     local_storage_dir: str = "storage"
+    r2_account_id: str = ""
     r2_endpoint_url: str = ""
-    r2_bucket_name: str = ""
+    r2_public_bucket_name: str = ""
+    r2_private_bucket_name: str = ""
     r2_access_key_id: str = ""
     r2_secret_access_key: SecretStr | None = None
-    r2_region: str = "auto"
+    r2_public_base_url: str = ""
     # URL pública opcional (CDN / domínio dedicado restrito ao prefixo catalog/).
     # Quando vazio, as imagens do catálogo são servidas pelo endpoint público do FastAPI.
     catalog_public_base_url: str = ""
@@ -94,53 +104,68 @@ class Settings(BaseSettings):
     )
 
     @property
+    def environment_name(self) -> str:
+        return (self.environment or self.app_env).strip().lower()
+
+    @property
     def is_production(self) -> bool:
-        return self.app_env.strip().lower() not in NON_PRODUCTION_ENVS
+        return self.environment_name not in NON_PRODUCTION_ENVS
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        return re.sub(r"^(?:postgres|postgresql)://", "postgresql+psycopg://", value.strip())
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: str | list[str]) -> list[str]:
+        if isinstance(value, str):
+            raw = value.strip()
+            value = json.loads(raw) if raw.startswith("[") else raw.split(",")
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ValueError("CORS_ORIGINS deve ser uma lista de origens.")
+        return [origin for item in value if (origin := item.strip().rstrip("/"))]
+
+    @field_validator("cookie_domain", mode="before")
+    @classmethod
+    def _normalize_cookie_domain(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
 
     @model_validator(mode="after")
     def _validate_security(self) -> "Settings":
         if self.cookie_samesite == "none" and not self.cookie_secure:
             raise ValueError("COOKIE_SAMESITE=none exige COOKIE_SECURE=true.")
 
-        if not self.is_production:
-            return self
-
         errors: list[str] = []
-
-        errors.extend(
-            _validate_production_secret(
-                "JWT_SECRET_KEY",
-                self.jwt_secret_key.get_secret_value(),
-                min_length=MIN_JWT_SECRET_LENGTH,
+        if self.is_production:
+            errors.extend(
+                _validate_production_secret(
+                    "JWT_SECRET_KEY",
+                    self.jwt_secret_key.get_secret_value(),
+                    min_length=MIN_JWT_SECRET_LENGTH,
+                )
             )
-        )
-
-        if self.payment_provider == "mock":
-            errors.append(
-                "PAYMENT_PROVIDER não pode ser 'mock' em produção."
+            errors.extend(
+                _validate_production_secret(
+                    "PAYMENT_WEBHOOK_SECRET",
+                    self.payment_webhook_secret.get_secret_value(),
+                    min_length=MIN_WEBHOOK_SECRET_LENGTH,
+                )
             )
+            if not self.cookie_secure:
+                errors.append("COOKIE_SECURE deve ser true em staging/produção.")
+            if not self.cors_origins or "*" in self.cors_origins:
+                errors.append("CORS_ORIGINS exige origens explícitas em staging/produção.")
 
-        if self.invoice_provider == "mock":
-            errors.append(
-                "INVOICE_PROVIDER não pode ser 'mock' em produção."
-            )
+        if self.is_production and self.environment_name != "staging":
+            if self.payment_provider == "mock":
+                errors.append("PAYMENT_PROVIDER não pode ser 'mock' em produção.")
+            if self.invoice_provider == "mock":
+                errors.append("INVOICE_PROVIDER não pode ser 'mock' em produção.")
+            if self.storage_backend != "r2":
+                errors.append("STORAGE_BACKEND deve ser 'r2' em produção.")
 
-        errors.extend(
-            _validate_production_secret(
-                "PAYMENT_WEBHOOK_SECRET",
-                self.payment_webhook_secret.get_secret_value(),
-                min_length=MIN_WEBHOOK_SECRET_LENGTH,
-            )
-        )
-
-        if not self.cookie_secure:
-            errors.append("COOKIE_SECURE deve ser true em produção.")
-
-        if self.storage_backend != "r2":
-            errors.append(
-                "STORAGE_BACKEND deve ser 'r2' em produção (storage 'local' não é permitido)."
-            )
-        else:
+        if self.storage_backend == "r2":
             r2_secret = (
                 self.r2_secret_access_key.get_secret_value().strip()
                 if self.r2_secret_access_key is not None
@@ -149,22 +174,47 @@ class Settings(BaseSettings):
             missing_r2 = [
                 env_name
                 for env_name, val in (
-                    ("R2_ENDPOINT_URL", self.r2_endpoint_url.strip()),
-                    ("R2_BUCKET_NAME", self.r2_bucket_name.strip()),
+                    ("R2_PUBLIC_BUCKET_NAME", self.r2_public_bucket_name.strip()),
+                    ("R2_PRIVATE_BUCKET_NAME", self.r2_private_bucket_name.strip()),
                     ("R2_ACCESS_KEY_ID", self.r2_access_key_id.strip()),
                     ("R2_SECRET_ACCESS_KEY", r2_secret),
+                    ("R2_PUBLIC_BASE_URL", self.r2_public_base_url.strip()),
                 )
                 if not val
             ]
+            if not (self.r2_endpoint_url.strip() or self.r2_account_id.strip()):
+                missing_r2.append("R2_ENDPOINT_URL ou R2_ACCOUNT_ID")
             if missing_r2:
                 errors.append(
-                    "Credenciais obrigatórias do Cloudflare R2 ausentes em produção: "
-                    + ", ".join(missing_r2)
+                    "Configuração obrigatória do Cloudflare R2 ausente: " + ", ".join(missing_r2)
                 )
+            else:
+                self.r2_endpoint_url = self.r2_endpoint_url.strip().rstrip("/") or (
+                    f"https://{self.r2_account_id.strip()}.r2.cloudflarestorage.com"
+                )
+                self.r2_public_bucket_name = self.r2_public_bucket_name.strip()
+                self.r2_private_bucket_name = self.r2_private_bucket_name.strip()
+                if self.r2_public_bucket_name == self.r2_private_bucket_name:
+                    errors.append("R2_PUBLIC_BUCKET_NAME e R2_PRIVATE_BUCKET_NAME devem ser distintos.")
+                base = urlsplit(self.r2_public_base_url.strip())
+                schemes = {"https"} if self.is_production else {"http", "https"}
+                if (
+                    base.scheme not in schemes
+                    or not base.hostname
+                    or base.username is not None
+                    or base.query
+                    or base.fragment
+                ):
+                    errors.append(
+                        "R2_PUBLIC_BASE_URL deve ser uma URL pública válida (HTTPS em staging/produção)."
+                    )
+                else:
+                    path = re.sub(r"/+", "/", base.path).rstrip("/")
+                    self.r2_public_base_url = urlunsplit((base.scheme, base.netloc, path, "", ""))
 
         if errors:
             raise ValueError(
-                f"Configuração insegura para APP_ENV={self.app_env!r}: " + " | ".join(errors)
+                f"Configuração inválida para ENVIRONMENT={self.environment_name!r}: " + " | ".join(errors)
             )
         return self
 

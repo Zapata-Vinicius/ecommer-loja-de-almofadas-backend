@@ -19,7 +19,7 @@ def test_health_endpoint() -> None:
     client = TestClient(app)
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "database": "ok", "storage": "local"}
 
 
 def test_cors_allows_local_frontend_and_rejects_unknown_origin() -> None:

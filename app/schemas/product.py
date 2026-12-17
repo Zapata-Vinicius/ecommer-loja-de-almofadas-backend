@@ -13,6 +13,7 @@ from pydantic import (
 
 from app.core.config import settings
 from app.models.product import PrintMode, Product, ProductImage, ProductType
+from app.services.storage.r2 import build_r2_public_url
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -38,6 +39,10 @@ def resolve_catalog_image_url(
 ) -> str:
     if for_admin:
         return f"/api/v1/admin/products/{image.product_id}/images/{image.id}"
+    if settings.storage_backend == "r2" and image.file_key.startswith(
+        f"catalog/products/{image.product_id}/"
+    ):
+        return build_r2_public_url(settings.r2_public_base_url, image.file_key)
     public_path = f"/api/v1/products/{image.product_id}/images/{image.id}"
     base_url = settings.catalog_public_base_url.strip().rstrip("/")
     if base_url:

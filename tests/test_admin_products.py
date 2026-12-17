@@ -1,5 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
+from threading import Event
 import uuid
 
 from fastapi.testclient import TestClient
@@ -431,6 +433,8 @@ def test_product_images_upload_primary_serving_and_delete(
     img1_row = db.get(ProductImage, uuid.UUID(img1["id"]))
     assert img1_row is not None
     assert img1_row.file_key.startswith(f"catalog/products/{product_id}/")
+    assert img1_row.file_key.endswith(".webp")
+    assert img1_row.content_type == "image/webp"
     assert tmp_storage.exists(img1_row.file_key)
 
     # 2) Segunda imagem (JPEG) com is_primary=False
@@ -463,7 +467,8 @@ def test_product_images_upload_primary_serving_and_delete(
     # Serving público: Cache-Control no-cache + ETag + nosniff
     pub_img_resp = client.get(pub["images"][0]["url"])
     assert pub_img_resp.status_code == 200
-    assert pub_img_resp.content == webp_bytes
+    with Image.open(io.BytesIO(pub_img_resp.content)) as image:
+        assert image.format == "WEBP"
     assert pub_img_resp.headers["content-type"] == "image/webp"
     assert pub_img_resp.headers["cache-control"] == "public, no-cache"
     assert pub_img_resp.headers["etag"] == f'"{img3["id"]}"'
@@ -473,7 +478,7 @@ def test_product_images_upload_primary_serving_and_delete(
     # Pré-visualização admin: Cache-Control no-store + nosniff
     admin_img_resp = client.get(f"/api/v1/admin/products/{product_id}/images/{img3['id']}")
     assert admin_img_resp.status_code == 200
-    assert admin_img_resp.content == webp_bytes
+    assert admin_img_resp.content == pub_img_resp.content
     assert admin_img_resp.headers["cache-control"] == "no-store"
     assert admin_img_resp.headers["x-content-type-options"] == "nosniff"
 
@@ -569,7 +574,7 @@ def test_catalog_images_follow_variant_visibility(
     images = client.get(detail_url).json()["images"]
     assert [image["variant_id"] for image in images] == [None, variant_id]
     public_photo = images[1]["url"]
-    assert client.get(public_photo).content == files["file"][1]
+    assert client.get(public_photo).headers["content-type"] == "image/webp"
 
     # Desativa a variante via PATCH -> foto vinculada some do catálogo público e retorna 404 no endpoint público
     deact = client.patch(
@@ -606,6 +611,69 @@ def test_catalog_images_follow_variant_visibility(
     ]
 
 
+def test_legacy_jpeg_from_storage_remains_readable_and_deletable(
+    client: TestClient,
+    db: Session,
+    tmp_storage: LocalStorageAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _login_as_admin(client, db)
+    product = client.post("/api/v1/admin/products", json=BASE_PRODUCT).json()
+    product_id = uuid.UUID(product["id"])
+    key = f"catalog/products/{product_id}/legacy.jpg"
+    jpeg = _make_image_bytes("JPEG")
+    tmp_storage.save(key, jpeg, "image/jpeg")
+    row = ProductImage(product_id=product_id, file_key=key, content_type="image/jpeg")
+    db.add(row)
+    db.commit()
+
+    path = f"/api/v1/products/{product_id}/images/{row.id}"
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == jpeg
+
+    monkeypatch.setattr(settings, "storage_backend", "r2")
+    monkeypatch.setattr(settings, "r2_public_base_url", "https://images.example.com")
+    public = client.get(f"/api/v1/products/{product['slug']}").json()
+    assert public["images"][0]["url"] == f"https://images.example.com/{key}"
+    redirect = client.get(path, follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == public["images"][0]["url"]
+    assert redirect.content == b""
+    assert client.delete(path.replace("/v1/", "/v1/admin/")).status_code == 204
+    assert not tmp_storage.exists(key)
+
+
+def test_slow_catalog_storage_does_not_block_health(
+    client: TestClient, db: Session, tmp_storage: LocalStorageAdapter, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _login_as_admin(client, db)
+    product = client.post("/api/v1/admin/products", json=BASE_PRODUCT).json()
+    started = Event()
+    release = Event()
+    save = tmp_storage.save
+
+    def slow_save(file_key, data, content_type):
+        started.set()
+        assert release.wait(10), "Timed out waiting to release storage"
+        return save(file_key, data, content_type)
+
+    monkeypatch.setattr(tmp_storage, "save", slow_save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        upload = pool.submit(
+            client.post,
+            f"/api/v1/admin/products/{product['id']}/images",
+            files={"file": ("cover.png", _make_image_bytes(), "image/png")},
+        )
+        try:
+            assert started.wait(5), "Upload did not reach storage"
+            assert pool.submit(client.get, "/health").result(timeout=5).status_code == 200
+        finally:
+            release.set()
+        assert upload.result(timeout=5).status_code == 201
+
+
 def test_image_upload_rejects_invalid_format_and_oversized_payload(
     client: TestClient, db: Session, tmp_storage: LocalStorageAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -613,19 +681,19 @@ def test_image_upload_rejects_invalid_format_and_oversized_payload(
     prod = client.post("/api/v1/admin/products", json=BASE_PRODUCT).json()
     product_id = prod["id"]
 
-    # Magic bytes falsos (texto com extensão .png) -> 415
+    # Magic bytes falsos (texto com extensão .png) -> 400
     fake_png = client.post(
         f"/api/v1/admin/products/{product_id}/images",
         files={"file": ("malicioso.png", b"nao-eh-png", "image/png")},
     )
-    assert fake_png.status_code == 415
+    assert fake_png.status_code == 400
 
     # Arquivo vazio -> 415
     empty = client.post(
         f"/api/v1/admin/products/{product_id}/images",
         files={"file": ("vazio.png", b"", "image/png")},
     )
-    assert empty.status_code == 415
+    assert empty.status_code == 400
 
     # Acima do limite -> 413 (via middleware / leitura limitada)
     monkeypatch.setattr(settings, "upload_max_size_bytes", 128)
@@ -862,6 +930,7 @@ def test_delete_image_commit_failure_preserves_file_in_storage(
     assert image_row is not None
     file_key = image_row.file_key
     assert tmp_storage.exists(file_key)
+    stored_bytes = tmp_storage.read(file_key)
 
     def _fail_commit(self: Session) -> None:
         raise RuntimeError("simulated delete commit failure")
@@ -873,7 +942,7 @@ def test_delete_image_commit_failure_preserves_file_in_storage(
 
     # Ação compensatória restaura os bytes exatos no storage e o banco permanece consistente
     assert tmp_storage.exists(file_key)
-    assert tmp_storage.read(file_key) == png_bytes
+    assert tmp_storage.read(file_key) == stored_bytes
     db.expire_all()
     assert db.get(ProductImage, uuid.UUID(image_id)) is not None
 
@@ -983,21 +1052,21 @@ def test_upload_image_does_not_call_storage_save_when_variant_invalid_or_removed
     assert save_calls == []
 
     # 2) variant_id existe no fast-fail, mas é removida concorrentemente antes do lock -> 404 sem chamar storage.save
-    original_validate = admin_product_service.validate_image_payload
+    original_optimize = admin_product_service.optimize_catalog_image
 
-    def _validate_and_remove_variant(data: bytes, filename: str | None):
-        spec = original_validate(data, filename)
+    def _optimize_and_remove_variant(data, filename, content_type, *, max_side):
+        optimized = original_optimize(data, filename, content_type, max_side=max_side)
         with SessionLocal() as concurrent_db:
             variant_row = concurrent_db.get(ProductVariant, uuid.UUID(variant_id))
             if variant_row is not None:
                 concurrent_db.delete(variant_row)
                 concurrent_db.commit()
-        return spec
+        return optimized
 
     monkeypatch.setattr(
         admin_product_service,
-        "validate_image_payload",
-        _validate_and_remove_variant,
+        "optimize_catalog_image",
+        _optimize_and_remove_variant,
     )
 
     race_resp = client.post(
@@ -1052,7 +1121,7 @@ def test_public_product_image_etag_revalidation_and_deactivation(
     # 1) GET sem If-None-Match -> 200 com Cache-Control: public, no-cache e ETag
     resp_linked = client.get(linked_url)
     assert resp_linked.status_code == 200
-    assert resp_linked.content == png_bytes
+    assert resp_linked.headers["content-type"] == "image/webp"
     assert resp_linked.headers["cache-control"] == "public, no-cache"
     assert resp_linked.headers["x-content-type-options"] == "nosniff"
     assert resp_linked.headers["content-disposition"] == "inline"

@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from fastapi import (
@@ -156,14 +157,15 @@ def update_collection_media(
     "/admin/collections/{collection_id}/media/{media_id}",
     status_code=status.HTTP_204_NO_CONTENT,
 )
-def delete_collection_media(
+async def delete_collection_media(
     collection_id: uuid.UUID,
     media_id: uuid.UUID,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
     storage: StorageAdapter = Depends(get_storage_adapter_dep),
 ) -> Response:
-    collection_service.delete_collection_media(
+    await asyncio.to_thread(
+        collection_service.delete_collection_media,
         db,
         collection_id=collection_id,
         media_id=media_id,

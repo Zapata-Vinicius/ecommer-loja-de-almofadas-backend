@@ -364,7 +364,7 @@ def test_upload_rejects_image_exceeding_pixel_limit_and_decompression_bomb_warni
     _login_customer(client)
     product = _create_product(db, slug="almofada-pixel-bomb")
 
-    # 1. Imagem válida pequena em bytes (~50 KB), mas com 49 MP (> 40 MP) -> 415
+    # 1. Imagem válida pequena em bytes (~50 KB), mas com 49 MP (> 25 MP) -> 415
     big_dim_png = _make_image_bytes("PNG", size=(7000, 7000))
     resp_pixels = client.post(
         "/api/v1/uploads/prints",

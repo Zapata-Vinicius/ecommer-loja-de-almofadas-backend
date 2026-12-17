@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
+from threading import get_ident
 import uuid
 
 from fastapi.testclient import TestClient
@@ -542,7 +543,8 @@ def test_collection_media_upload_limit_lock_and_cleanup(
     assert preview.headers["cache-control"] == "no-store"
     assert preview.headers["x-content-type-options"] == "nosniff"
     assert preview.headers["content-disposition"] == "inline"
-    assert preview.content == png
+    with Image.open(io.BytesIO(preview.content)) as image:
+        assert image.format == "WEBP"
 
     # 5) PATCH media alt_text & position
     patch_media = client.patch(
@@ -580,6 +582,96 @@ def test_collection_media_upload_limit_lock_and_cleanup(
     orphaned_key = spy_storage.save_calls[-1]
     assert orphaned_key in spy_storage.delete_calls
     assert not spy_storage.exists(orphaned_key)
+
+
+@pytest.mark.parametrize("failure", ["storage", "commit"])
+def test_collection_media_delete_is_retryable_after_failure(
+    client: TestClient,
+    db: Session,
+    spy_storage: _SpyStorage,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    _login_as_admin(client, db)
+    collection = client.post("/api/v1/admin/collections", json=BASE_COLLECTION)
+    assert collection.status_code == 201
+    collection_id = collection.json()["id"]
+    path = f"/api/v1/admin/collections/{collection_id}/media"
+    uploaded = client.post(path, files={"file": ("banner.png", _make_image_bytes(), "image/png")})
+    assert uploaded.status_code == 201
+    media_id = uuid.UUID(uploaded.json()["id"])
+    key = spy_storage.save_calls[-1]
+    original = spy_storage.read(key)
+    delete_url = f"{path}/{media_id}"
+
+    assert client.portal is not None
+    event_loop_thread = client.portal.call(get_ident)
+
+    def unavailable_delete(file_key: str) -> None:
+        assert get_ident() != event_loop_thread
+        assert file_key == key
+        raise StorageError("simulated origin timeout")
+
+    def unavailable_commit(self: Session) -> None:
+        raise RuntimeError("simulated database commit failure")
+
+    with monkeypatch.context() as patch:
+        if failure == "storage":
+            patch.setattr(spy_storage, "delete", unavailable_delete)
+            response = client.delete(delete_url)
+            assert response.status_code == 503
+            assert response.json()["detail"]["code"] == "storage_delete_failed"
+            assert "simulated origin timeout" not in response.text
+            assert "Failed to delete collection media" in caplog.text
+        else:
+            patch.setattr(Session, "commit", unavailable_commit)
+            with pytest.raises(RuntimeError, match="simulated database commit failure"):
+                client.delete(delete_url)
+            assert spy_storage.delete_calls == [key]
+            assert spy_storage.save_calls == [key, key]
+
+    assert db.get(CollectionMedia, media_id) is not None
+    assert spy_storage.read(key) == original
+
+    assert client.delete(delete_url).status_code == 204
+    db.expire_all()
+    assert db.get(CollectionMedia, media_id) is None
+    assert not spy_storage.exists(key)
+
+
+def test_legacy_collection_png_remains_readable_and_deletable(
+    client: TestClient,
+    db: Session,
+    spy_storage: _SpyStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _login_as_admin(client, db)
+    collection = client.post("/api/v1/admin/collections", json=BASE_COLLECTION).json()
+    collection_id = uuid.UUID(collection["id"])
+    key = f"collections/{collection_id}/legacy.png"
+    png = _make_image_bytes("PNG")
+    spy_storage.save(key, png, "image/png")
+    media = CollectionMedia(collection_id=collection_id, file_key=key, mime_type="image/png")
+    db.add(media)
+    db.commit()
+
+    path = f"/api/v1/collections/{collection_id}/media/{media.id}"
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.content == png
+
+    monkeypatch.setattr(settings, "storage_backend", "r2")
+    monkeypatch.setattr(settings, "r2_public_base_url", "https://images.example.com")
+    public = client.get(f"/api/v1/collections/{collection['slug']}").json()
+    assert public["media"][0]["url"] == f"https://images.example.com/{key}"
+    redirect = client.get(path, follow_redirects=False)
+    assert redirect.status_code == 307
+    assert redirect.headers["location"] == public["media"][0]["url"]
+    assert redirect.content == b""
+    assert client.delete(path.replace("/v1/", "/v1/admin/")).status_code == 204
+    assert not spy_storage.exists(key)
 
 
 def test_public_home_visibility_cache_etag_and_base_url(
@@ -710,7 +802,7 @@ def test_public_home_visibility_cache_etag_and_base_url(
     assert first_get.headers["etag"] == f'"{m1_id}"'
     assert first_get.headers["x-content-type-options"] == "nosniff"
     assert first_get.headers["content-disposition"] == "inline"
-    assert first_get.content == png
+    assert first_get.headers["content-type"] == "image/webp"
     assert len(spy_storage.read_calls) == 1
 
     not_modified = client.get(media_path, headers={"If-None-Match": f'"{m1_id}"'})

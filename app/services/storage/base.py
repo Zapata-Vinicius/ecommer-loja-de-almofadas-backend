@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from ntpath import isreserved
 from pathlib import PurePosixPath
 
 
@@ -18,14 +19,21 @@ def validate_storage_key(file_key: str) -> str:
     """Validate that file_key is a clean relative POSIX path without traversal."""
     if not file_key or "\x00" in file_key or "\\" in file_key:
         raise StoragePathError("Invalid storage key.")
-    if file_key.startswith("/") or ":" in file_key.split("/", 1)[0]:
+    if file_key.startswith("/") or ":" in file_key:
         raise StoragePathError("Storage key must be a relative path.")
 
     parts = file_key.split("/")
-    if any(part in ("", ".", "..") for part in parts):
+    if any(
+        part in ("", ".", "..") or isreserved(part) for part in parts
+    ):
         raise StoragePathError("Storage key contains forbidden path segments.")
 
     return PurePosixPath(*parts).as_posix()
+
+
+def is_public_catalog_key(file_key: str) -> bool:
+    """Classify a validated key. Every namespace outside the catalog is private."""
+    return file_key.startswith(("catalog/products/", "collections/"))
 
 
 class StorageAdapter(ABC):

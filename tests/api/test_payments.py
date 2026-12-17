@@ -304,7 +304,10 @@ def test_dev_mock_approve_blocked_in_production(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     order_id, _, _ = _create_order_and_checkout(db, customer)
-    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "environment", "production")
 
-    resp = client.post(f"/api/v1/dev/mock-payments/{order_id}/approve")
+    resp = client.post(
+        f"/api/v1/dev/mock-payments/{order_id}/approve",
+        headers={"Origin": str(client.base_url)},
+    )
     assert resp.status_code == 404

@@ -8,6 +8,7 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.models.product import PrintMode, Product, ProductImage, ProductType, ProductVariant
@@ -21,6 +22,7 @@ from app.schemas.product import (
     ProductVariantResponse,
     ProductVariantUpdate,
 )
+from app.services.image_optimizer import PRODUCT_MAX_SIDE, optimize_catalog_image
 from app.services.storage_service import (
     StorageAdapter,
     StorageError,
@@ -28,7 +30,7 @@ from app.services.storage_service import (
     StoragePathError,
     validate_storage_key,
 )
-from app.services.upload_service import read_upload_bounded, validate_image_payload
+from app.services.upload_service import WEBP_SPEC, read_upload_bounded
 
 
 logger = logging.getLogger(__name__)
@@ -313,6 +315,21 @@ async def upload_product_image(
     max_size_bytes: int | None = None,
 ) -> ProductImageResponse:
     # Fast-fail antes de ler o stream se o produto não existe.
+    await run_in_threadpool(_check_upload_product, db, product_id, variant_id)
+    limit = max_size_bytes if max_size_bytes is not None else settings.upload_max_size_bytes
+    data = await read_upload_bounded(file, limit)
+    data = await run_in_threadpool(
+        optimize_catalog_image, data, file.filename, file.content_type, max_side=PRODUCT_MAX_SIDE
+    )
+    return await run_in_threadpool(
+        _persist_product_image, db, product_id=product_id, data=data, storage=storage,
+        alt_text=alt_text, position=position, is_primary=is_primary, variant_id=variant_id,
+    )
+
+
+def _check_upload_product(
+    db: Session, product_id: uuid.UUID, variant_id: uuid.UUID | None
+) -> None:
     exists = db.scalar(select(Product.id).where(Product.id == product_id))
     if exists is None:
         raise _error(status.HTTP_404_NOT_FOUND, "product_not_found", "Product not found")
@@ -328,14 +345,23 @@ async def upload_product_image(
             "Variant not found",
         )
 
-    limit = max_size_bytes if max_size_bytes is not None else settings.upload_max_size_bytes
-    data = await read_upload_bounded(file, limit)
-    spec = validate_image_payload(data, file.filename)
 
+def _persist_product_image(
+    db: Session,
+    *,
+    product_id: uuid.UUID,
+    data: bytes,
+    storage: StorageAdapter,
+    alt_text: str | None,
+    position: int,
+    is_primary: bool,
+    variant_id: uuid.UUID | None,
+) -> ProductImageResponse:
     normalized_alt = alt_text.strip() if alt_text is not None else None
     if normalized_alt == "":
         normalized_alt = None
 
+    file_key: str | None = None
     saved_key: str | None = None
     committed = False
     try:
@@ -362,12 +388,12 @@ async def upload_product_image(
                     "Variant not found",
                 )
 
-        file_key = f"{_catalog_prefix(product_id)}{uuid.uuid4()}.{spec.canonical_ext}"
+        file_key = f"{_catalog_prefix(product_id)}{uuid.uuid4()}.{WEBP_SPEC.canonical_ext}"
         try:
             saved_key = storage.save(
                 file_key=file_key,
                 data=data,
-                content_type=spec.content_type,
+                content_type=WEBP_SPEC.content_type,
             )
         except StorageError as exc:
             raise _error(
@@ -404,7 +430,7 @@ async def upload_product_image(
             product_id=product_id,
             variant_id=variant_id,
             file_key=saved_key,
-            content_type=spec.content_type,
+            content_type=WEBP_SPEC.content_type,
             alt_text=normalized_alt,
             position=position,
             is_primary=effective_is_primary,
@@ -416,13 +442,14 @@ async def upload_product_image(
     except Exception:
         if not committed:
             db.rollback()
-            if saved_key is not None:
+            cleanup_key = saved_key or file_key
+            if cleanup_key is not None:
                 try:
-                    storage.delete(saved_key)
+                    storage.delete(cleanup_key)
                 except StorageError:
                     logger.warning(
-                        "Failed to clean up orphaned catalog image %s after DB error",
-                        saved_key,
+                        "Failed to clean up incomplete catalog image %s",
+                        cleanup_key,
                     )
         raise
 

@@ -1,16 +1,28 @@
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.product import Product
 from app.schemas.product import ProductResponse
 from app.services import admin_product_service
+from app.services.storage.r2 import build_r2_public_url
 from app.services.storage_service import StorageAdapter, get_storage_adapter_dep
 
 router = APIRouter(tags=["products"])
+
+
+def redirect_catalog_media(file_key: str) -> RedirectResponse | None:
+    if settings.storage_backend == "r2":
+        return RedirectResponse(
+            build_r2_public_url(settings.r2_public_base_url, file_key),
+            headers={"Cache-Control": "no-store"},
+        )
+    return None
 
 
 @router.get("/products", response_model=list[ProductResponse])
@@ -79,6 +91,8 @@ def get_public_product_image(
         image_id=image_id,
         require_active_product=True,
     )
+    if redirect := redirect_catalog_media(validated_key):
+        return redirect
     etag = f'"{image.id}"'
     if _etag_matches(if_none_match, etag):
         return Response(

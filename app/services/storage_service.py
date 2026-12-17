@@ -22,10 +22,10 @@ def get_storage_adapter(app_settings: Settings | None = None) -> StorageAdapter:
         )
         return R2StorageAdapter(
             endpoint_url=cfg.r2_endpoint_url,
-            bucket_name=cfg.r2_bucket_name,
+            public_bucket_name=cfg.r2_public_bucket_name,
+            private_bucket_name=cfg.r2_private_bucket_name,
             access_key_id=cfg.r2_access_key_id,
             secret_access_key=secret,
-            region=cfg.r2_region,
         )
     raise StorageError(f"Unsupported STORAGE_BACKEND: {cfg.storage_backend!r}")
 

@@ -9,6 +9,7 @@ from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, contains_eager, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.models.collection import Collection, CollectionMedia, CollectionProduct
@@ -25,6 +26,7 @@ from app.schemas.collection import (
     PublicHomeCollectionResponse,
     ensure_utc,
 )
+from app.services.image_optimizer import COLLECTION_MAX_SIDE, optimize_catalog_image
 from app.services.storage_service import (
     StorageAdapter,
     StorageError,
@@ -32,7 +34,7 @@ from app.services.storage_service import (
     StoragePathError,
     validate_storage_key,
 )
-from app.services.upload_service import read_upload_bounded, validate_image_payload
+from app.services.upload_service import WEBP_SPEC, read_upload_bounded
 
 logger = logging.getLogger(__name__)
 
@@ -305,8 +307,24 @@ async def upload_collection_media(
         else settings.upload_max_size_bytes
     )
     data = await read_upload_bounded(file, limit)
-    spec = validate_image_payload(data, file.filename)
+    data = await run_in_threadpool(
+        optimize_catalog_image, data, file.filename, file.content_type, max_side=COLLECTION_MAX_SIDE
+    )
+    return await run_in_threadpool(
+        _persist_collection_media, db, collection_id=collection_id, data=data,
+        storage=storage, alt_text=alt_text, position=position,
+    )
 
+
+def _persist_collection_media(
+    db: Session,
+    *,
+    collection_id: uuid.UUID,
+    data: bytes,
+    storage: StorageAdapter,
+    alt_text: str | None,
+    position: int,
+) -> CollectionMediaResponse:
     normalized_alt = alt_text.strip() if alt_text is not None else None
     if normalized_alt == "":
         normalized_alt = None
@@ -343,14 +361,14 @@ async def upload_collection_media(
             )
 
         target_key = (
-            f"{_collection_media_prefix(collection_id)}{uuid.uuid4()}.{spec.canonical_ext}"
+            f"{_collection_media_prefix(collection_id)}{uuid.uuid4()}.{WEBP_SPEC.canonical_ext}"
         )
         storage_attempted = True
         try:
             saved_key = storage.save(
                 file_key=target_key,
                 data=data,
-                content_type=spec.content_type,
+                content_type=WEBP_SPEC.content_type,
             )
         except StorageError as exc:
             raise _error(
@@ -362,7 +380,7 @@ async def upload_collection_media(
         media = CollectionMedia(
             collection_id=collection_id,
             file_key=saved_key,
-            mime_type=spec.content_type,
+            mime_type=WEBP_SPEC.content_type,
             alt_text=normalized_alt,
             position=position,
         )
@@ -435,9 +453,8 @@ def delete_collection_media(
     media_id: uuid.UUID,
     storage: StorageAdapter,
 ) -> None:
-    locked_collection = db.scalar(
-        select(Collection).where(Collection.id == collection_id).with_for_update()
-    )
+    collection_lock = select(Collection).where(Collection.id == collection_id).with_for_update()
+    locked_collection = db.scalar(collection_lock)
     if locked_collection is None:
         raise _error(
             status.HTTP_404_NOT_FOUND,
@@ -445,12 +462,11 @@ def delete_collection_media(
             "Collection not found",
         )
 
-    media = db.scalar(
-        select(CollectionMedia).where(
-            CollectionMedia.id == media_id,
-            CollectionMedia.collection_id == collection_id,
-        )
+    media_query = select(CollectionMedia).where(
+        CollectionMedia.id == media_id,
+        CollectionMedia.collection_id == collection_id,
     )
+    media = db.scalar(media_query)
     if media is None:
         raise _error(
             status.HTTP_404_NOT_FOUND,
@@ -475,18 +491,48 @@ def delete_collection_media(
             "Storage temporarily unavailable",
         )
 
-    db.delete(media)
-    locked_collection.updated_at = datetime.now(timezone.utc)
-    db.commit()
+    mime_type = media.mime_type
+    try:
+        backup: bytes | None = storage.read(validated_key)
+    except StorageObjectNotFoundError:
+        backup = None
+    except StorageError as exc:
+        db.rollback()
+        logger.warning("Failed to read collection media %s before deletion", media_id)
+        raise _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "Storage temporarily unavailable",
+        ) from exc
 
-    # Remoção best-effort no storage após o commit no banco.
     try:
         storage.delete(validated_key)
-    except StorageError:
-        logger.warning(
-            "Failed to delete collection media %s from storage after DB commit",
-            validated_key,
-        )
+    except StorageError as exc:
+        db.rollback()
+        logger.warning("Failed to delete collection media %s from storage", media_id)
+        raise _error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "storage_delete_failed",
+            "Could not delete collection media. Retry the request.",
+        ) from exc
+
+    try:
+        db.delete(media)
+        locked_collection.updated_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception:
+        db.rollback()
+        if backup is not None:
+            try:
+                # Restore only if the deletion did not commit and no retry removed the row.
+                with db.begin():
+                    if db.scalar(collection_lock) is not None and db.scalar(
+                        media_query.where(CollectionMedia.file_key == validated_key)
+                    ) is not None:
+                        storage.save(validated_key, backup, mime_type)
+            except Exception:
+                logger.warning("Failed to restore collection media %s after database error", media_id)
+        raise
 
 
 def resolve_collection_media(

@@ -57,6 +57,7 @@ def set_auth_cookie(response: Response, token: str) -> None:
         httponly=True,
         samesite=settings.cookie_samesite,
         secure=settings.cookie_secure,
+        domain=settings.cookie_domain,
         max_age=settings.jwt_expire_hours * 3600,
         path="/",
     )
@@ -68,5 +69,6 @@ def clear_auth_cookie(response: Response) -> None:
         httponly=True,
         samesite=settings.cookie_samesite,
         secure=settings.cookie_secure,
+        domain=settings.cookie_domain,
         path="/",
     )

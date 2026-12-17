@@ -8,6 +8,7 @@ from fastapi import HTTPException, UploadFile, status
 from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.models.product import PrintMode, Product
@@ -16,7 +17,8 @@ from app.schemas.upload import PrintUploadResponse
 from app.services.storage_service import StorageAdapter
 
 CHUNK_SIZE = 64 * 1024  # 64 KiB
-MAX_IMAGE_PIXELS = 40_000_000  # 40 MP explicit pixel cap against decompression bombs
+MAX_IMAGE_PIXELS = 25_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 @dataclass(frozen=True)
@@ -57,7 +59,38 @@ def detect_image_format_by_magic_bytes(data: bytes) -> ImageFormatSpec | None:
     return None
 
 
-def _extract_client_extension(filename: str | None) -> str:
+def validate_webp_dimensions(data: bytes) -> None:
+    """Check the WebP canvas before Pillow can allocate the decoder buffers."""
+    if len(data) < 20 or int.from_bytes(data[4:8], "little") != len(data) - 8:
+        raise ValueError("Invalid WebP container size")
+    chunk_size = int.from_bytes(data[16:20], "little")
+    if 20 + chunk_size + chunk_size % 2 > len(data):
+        raise ValueError("Truncated WebP chunk")
+
+    chunk = data[12:16]
+    if chunk == b"VP8X" and chunk_size == 10 and not data[20] & 0xC1 and data[21:24] == b"\x00" * 3:
+        width = 1 + int.from_bytes(data[24:27], "little")
+        height = 1 + int.from_bytes(data[27:30], "little")
+    elif chunk == b"VP8L" and chunk_size >= 5 and data[20] == 0x2F:
+        dimensions = int.from_bytes(data[21:25], "little")
+        if dimensions >> 29:
+            raise ValueError("Invalid WebP lossless version")
+        width = 1 + (dimensions & 0x3FFF)
+        height = 1 + ((dimensions >> 14) & 0x3FFF)
+    elif (
+        chunk == b"VP8 " and chunk_size >= 10 and not data[20] & 1
+        and data[23:26] == b"\x9d\x01\x2a"
+    ):
+        width = int.from_bytes(data[26:28], "little") & 0x3FFF
+        height = int.from_bytes(data[28:30], "little") & 0x3FFF
+    else:
+        raise ValueError("Invalid WebP dimensions header")
+
+    if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError("WebP dimensions exceed the pixel limit or are invalid")
+
+
+def extract_client_extension(filename: str | None) -> str:
     if not filename:
         return ""
     sanitized = filename.replace("\\", "/")
@@ -94,7 +127,7 @@ def validate_image_payload(data: bytes, filename: str | None) -> ImageFormatSpec
             detail="Unsupported file format. Only PNG, JPEG, and WEBP images are accepted",
         )
 
-    client_ext = _extract_client_extension(filename)
+    client_ext = extract_client_extension(filename)
     if client_ext and client_ext not in spec.allowed_extensions:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
@@ -102,6 +135,8 @@ def validate_image_payload(data: bytes, filename: str | None) -> ImageFormatSpec
         )
 
     try:
+        if spec == WEBP_SPEC:
+            validate_webp_dimensions(data)
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(io.BytesIO(data)) as img:
@@ -163,14 +198,15 @@ async def upload_custom_print(
     storage: StorageAdapter,
     max_size_bytes: int | None = None,
 ) -> PrintUploadResponse:
-    validate_customizable_product(db, product_id)
+    await run_in_threadpool(validate_customizable_product, db, product_id)
 
     limit = max_size_bytes if max_size_bytes is not None else settings.upload_max_size_bytes
     data = await read_upload_bounded(file, limit)
-    spec = validate_image_payload(data, file.filename)
+    spec = await run_in_threadpool(validate_image_payload, data, file.filename)
 
     file_key = f"uploads/prints/{user.id}/{uuid.uuid4()}.{spec.canonical_ext}"
-    saved_key = storage.save(
+    saved_key = await run_in_threadpool(
+        storage.save,
         file_key=file_key,
         data=data,
         content_type=spec.content_type,

@@ -20,6 +20,7 @@ from app.schemas.product import (
     _normalize_non_empty,
     resolve_catalog_image_url,
 )
+from app.services.storage.r2 import build_r2_public_url
 
 INT4_MAX = 2_147_483_647
 
@@ -51,6 +52,10 @@ def resolve_collection_media_url(
 ) -> str:
     if for_admin:
         return f"/api/v1/admin/collections/{media.collection_id}/media/{media.id}"
+    if settings.storage_backend == "r2" and media.file_key.startswith(
+        f"collections/{media.collection_id}/"
+    ):
+        return build_r2_public_url(settings.r2_public_base_url, media.file_key)
     public_path = f"/api/v1/collections/{media.collection_id}/media/{media.id}"
     base_url = settings.catalog_public_base_url.strip().rstrip("/")
     if base_url:

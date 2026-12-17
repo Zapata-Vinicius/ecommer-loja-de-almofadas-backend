@@ -83,7 +83,8 @@ def test_local_storage_wraps_not_found_and_os_errors(
 def test_r2_storage_wraps_not_found_and_sdk_errors() -> None:
     adapter = R2StorageAdapter(
         endpoint_url="https://example.r2.cloudflarestorage.com",
-        bucket_name="bucket",
+        public_bucket_name="catalog",
+        private_bucket_name="private",
         access_key_id="key",
         secret_access_key="secret",
     )
@@ -145,7 +146,8 @@ def test_r2_storage_wraps_client_init_invalid_region_error(
 
     adapter = R2StorageAdapter(
         endpoint_url="https://example.r2.cloudflarestorage.com",
-        bucket_name="bucket",
+        public_bucket_name="catalog",
+        private_bucket_name="private",
         access_key_id="key",
         secret_access_key="secret",
         region="bad region!",
