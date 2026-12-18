@@ -21,6 +21,9 @@ VALID_R2_CONFIG: dict[str, object] = {
 VALID_PAYMENT_PROD_CONFIG: dict[str, object] = {
     "payment_provider": "mercadopago",
     "payment_webhook_secret": STRONG_WEBHOOK_SECRET,
+    "mercadopago_access_token": "test-configured-token",
+    "mercadopago_env": "production",
+    "backend_public_url": "https://api.example.com",
 }
 
 VALID_INVOICE_PROD_CONFIG: dict[str, object] = {
@@ -112,6 +115,22 @@ def test_valid_production_config_is_accepted() -> None:
     assert s.storage_backend == "r2"
     assert s.payment_provider == "mercadopago"
     assert s.invoice_provider == "bling"
+
+
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        ({"mercadopago_access_token": " "}, "MERCADOPAGO_ACCESS_TOKEN"),
+        ({"backend_public_url": "http://localhost:8000"}, "BACKEND_PUBLIC_URL"),
+        ({"payment_webhook_secret": "dev-mock-webhook-secret"}, "PAYMENT_WEBHOOK_SECRET"),
+    ],
+)
+def test_mercadopago_rejects_invalid_configuration(override, error) -> None:
+    config = {**VALID_PAYMENT_PROD_CONFIG, **override}
+    with pytest.raises(ValidationError, match=error) as caught:
+        make_settings(app_env="development", jwt_secret_key=STRONG_SECRET, **config)
+    assert STRONG_WEBHOOK_SECRET not in str(caught.value)
+    assert "test-configured-token" not in str(caught.value)
 
 
 @pytest.mark.parametrize("scheme", ["postgres", "postgresql", "postgresql+psycopg"])

@@ -30,3 +30,24 @@ class MockPaymentApproveRequest(BaseModel):
         PaymentStatus.FAILED,
         PaymentStatus.REFUNDED,
     ] = PaymentStatus.PAID
+
+
+class MercadoPagoPreferenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: uuid.UUID
+
+
+class MercadoPagoPreferenceResponse(BaseModel):
+    order_id: uuid.UUID
+    preference_id: str
+    checkout_url: str
+    environment: Literal["sandbox", "production"]
+
+
+class MercadoPagoWebhookResponse(BaseModel):
+    status: Literal["processed", "ignored"]
+    reason: str | None = None
+    order_id: uuid.UUID | None = None
+    payment_status: PaymentStatus | None = None
+    fulfillment_status: FulfillmentStatus | None = None

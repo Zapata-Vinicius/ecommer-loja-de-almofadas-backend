@@ -106,6 +106,13 @@ class Order(Base):
     external_payment_id: Mapped[str | None] = mapped_column(
         String(255), unique=True, nullable=True
     )
+    mp_preference_id: Mapped[str | None] = mapped_column(
+        String(255), nullable=True, index=True
+    )
+    mp_checkout_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    mp_payment_id: Mapped[str | None] = mapped_column(
+        String(255), unique=True, nullable=True
+    )
     paid_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -129,6 +136,10 @@ class OrderItem(Base):
     __table_args__ = (
         CheckConstraint("quantity > 0", name="quantity_positive"),
         CheckConstraint("unit_price_cents >= 0", name="unit_price_cents_non_negative"),
+        CheckConstraint(
+            "reserved_stock_qty >= 0 AND reserved_stock_qty <= quantity",
+            name="reserved_stock_qty_range",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -157,6 +168,8 @@ class OrderItem(Base):
         Integer, nullable=False, default=0, server_default="0"
     )
     quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    # NULL identifies older items whose original reservation was not recorded.
+    reserved_stock_qty: Mapped[int | None] = mapped_column(Integer, nullable=True)
     unit_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
 
     # Snapshots: mudanças futuras no catálogo não alteram pedidos antigos.

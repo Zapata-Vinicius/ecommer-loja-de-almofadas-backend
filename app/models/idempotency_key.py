@@ -7,6 +7,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
+WEBHOOK_IDEMPOTENCY_PREFIX = "webhook:"
+
 
 class IdempotencyKey(Base):
     __tablename__ = "idempotency_keys"

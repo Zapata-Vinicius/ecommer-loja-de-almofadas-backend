@@ -97,10 +97,17 @@ class Settings(BaseSettings):
         default=SecretStr(DEFAULT_MOCK_WEBHOOK_SECRET)
     )
 
+    # Mercado Pago (Checkout Pro)
+    mercadopago_access_token: SecretStr | None = None
+    mercadopago_env: Literal["sandbox", "production"] = "sandbox"
+    frontend_url: str = ""
+    backend_public_url: str = ""
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     @property
@@ -131,12 +138,31 @@ class Settings(BaseSettings):
     def _normalize_cookie_domain(cls, value: str | None) -> str | None:
         return (value or "").strip() or None
 
+    @field_validator("mercadopago_env", mode="before")
+    @classmethod
+    def _normalize_mercadopago_env(cls, value: str) -> str:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("frontend_url", "backend_public_url", mode="before")
+    @classmethod
+    def _normalize_public_urls(cls, value: str | None) -> str:
+        return (value or "").strip().rstrip("/")
+
     @model_validator(mode="after")
     def _validate_security(self) -> "Settings":
         if self.cookie_samesite == "none" and not self.cookie_secure:
             raise ValueError("COOKIE_SAMESITE=none exige COOKIE_SECURE=true.")
 
         errors: list[str] = []
+        if self.payment_provider == "mercadopago":
+            token = self.mercadopago_access_token
+            if token is None or not token.get_secret_value().strip():
+                errors.append("MERCADOPAGO_ACCESS_TOKEN é obrigatório para Mercado Pago.")
+            webhook_secret = self.payment_webhook_secret.get_secret_value().strip()
+            if not webhook_secret or webhook_secret == DEFAULT_MOCK_WEBHOOK_SECRET:
+                errors.append("PAYMENT_WEBHOOK_SECRET deve ser a assinatura secreta do painel do Mercado Pago.")
+        if self.mercadopago_env == "production" and not self._has_public_backend_url():
+            errors.append("BACKEND_PUBLIC_URL deve ser uma URL HTTPS válida para Mercado Pago em produção.")
         if self.is_production:
             errors.extend(
                 _validate_production_secret(
@@ -217,6 +243,20 @@ class Settings(BaseSettings):
                 f"Configuração inválida para ENVIRONMENT={self.environment_name!r}: " + " | ".join(errors)
             )
         return self
+
+    def _has_public_backend_url(self) -> bool:
+        try:
+            url = urlsplit(self.backend_public_url)
+            return (
+                url.scheme == "https"
+                and bool(url.hostname)
+                and url.port != 0
+                and url.username is None
+                and not url.query
+                and not url.fragment
+            )
+        except ValueError:
+            return False
 
 
 settings = Settings()

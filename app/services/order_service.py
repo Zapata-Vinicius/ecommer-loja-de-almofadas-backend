@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.address import Address
-from app.models.idempotency_key import IdempotencyKey
+from app.models.idempotency_key import IdempotencyKey, WEBHOOK_IDEMPOTENCY_PREFIX
 from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
 from app.models.product import PrintMode, Product, ProductVariant
 from app.models.user import User
@@ -73,6 +73,8 @@ def validate_idempotency_key(raw_key: str | None) -> str | None:
             "invalid_idempotency_key",
             "Idempotency-Key must be 1..128 printable ASCII characters without spaces",
         )
+    if raw_key.startswith(WEBHOOK_IDEMPOTENCY_PREFIX):
+        raise _unprocessable("invalid_idempotency_key", "Idempotency-Key uses a reserved prefix")
     return raw_key
 
 
@@ -362,6 +364,7 @@ def create_order_with_idempotency(
                     variant_id=variant.id,
                     position=index,
                     quantity=item.quantity,
+                    reserved_stock_qty=item.quantity if variant.stock_qty is not None else 0,
                     unit_price_cents=unit_price,
                     product_name_snapshot=product.name,
                     sku_snapshot=variant.sku,
