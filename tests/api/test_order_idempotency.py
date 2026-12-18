@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 from pathlib import Path
 import threading
 import uuid
@@ -11,6 +13,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
+from app.models.idempotency_key import IdempotencyKey
 from app.models.user import User
 from app.schemas.order import OrderCreate, OrderItemCreate
 from app.services import order_service
@@ -81,6 +84,52 @@ def test_idempotency_key_replays_same_order_without_double_stock_decrement(
     assert second.json() == first.json()
     assert stock_of(db, variant) == 5
     assert order_count(db) == 1
+
+
+def test_shipping_aliases_replay_pre_stage10_hash(db: Session, customer: Customer) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=5)
+    headers = {"Idempotency-Key": "legacy-shipping"}
+    legacy = {
+        "address_id": str(address.id),
+        "shipping_service_code": "mock_pac",
+        "items": [item(variant, 2, custom_file_key=None)],
+    }
+    serialized = json.dumps(legacy, sort_keys=True, separators=(",", ":"))
+    legacy_hash = hashlib.sha256(serialized.encode()).hexdigest()
+    url = "/api/v1/orders"
+    first = customer.client.post(url, json=legacy, headers=headers)
+    assert first.status_code == 201
+    record = db.query(IdempotencyKey).filter_by(key="legacy-shipping").one()
+    assert record.request_hash == legacy_hash
+    for fields in (
+        {"shipping_service_code": "mock_pac"},
+        {"shipping_service_id": "mock_pac"},
+        {"shipping_service_id": "mock_pac", "shipping_service_code": "mock_pac"},
+    ):
+        body = {"address_id": legacy["address_id"], "items": legacy["items"], **fields}
+        replay = customer.client.post(url, json=body, headers=headers)
+        assert replay.status_code == 200
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.json()["id"] == first.json()["id"]
+    changed = {**legacy, "shipping_service_code": "mock_sedex"}
+    assert customer.client.post(url, json=changed, headers=headers).status_code == 409
+    assert order_count(db) == 1
+
+
+def test_reject_empty_or_conflicting_shipping_aliases(db: Session, customer: Customer) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=5)
+    for sid, code in [
+        ("mock_pac", "mock_sedex"), ("mock_pac", " "), (" ", "mock_pac"),
+        ("", "mock_pac"), ("mock_pac", ""), (" ", "\t"), ("", ""),
+        (None, "mock_pac"), ("mock_pac", None),
+    ]:
+        response = post_order(
+            customer, address, [item(variant)], shipping_service_id=sid, shipping_service_code=code
+        )
+        assert response.status_code == 422
+    assert order_count(db) == 0
 
 
 def test_idempotency_key_reused_with_different_payload_returns_409(

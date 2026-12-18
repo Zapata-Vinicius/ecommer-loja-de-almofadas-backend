@@ -93,6 +93,9 @@ def update_order_fulfillment(
         db,
         order_id=order_id,
         target_status=payload.fulfillment_status,
+        admin_id=_admin.id,
+        tracking_code=payload.tracking_code,
+        tracking_carrier=payload.tracking_carrier,
     )
 
 

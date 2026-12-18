@@ -78,6 +78,20 @@ def test_production_rejects_predictable_secret(weak_secret: str) -> None:
         make_settings(app_env="production", jwt_secret_key=weak_secret, cookie_secure=True)
 
 
+def test_melhorenvio_requires_live_environment_in_production() -> None:
+    params = dict(
+        **VALID_PROD_CONFIG, app_env="development", environment="production",
+        jwt_secret_key=STRONG_SECRET, cookie_secure=True, shipping_provider="melhorenvio",
+        melhor_envio_token="test-only-token", melhor_envio_origin_cep="01001000",
+        melhor_envio_user_agent="Test (test@example.org)",
+    )
+    with pytest.raises(ValidationError, match="MELHOR_ENVIO_ENV") as exc:
+        make_settings(**params, melhor_envio_env="sandbox")
+    assert "test-only-token" not in repr(exc.value.errors())
+    assert "test-only-token" not in exc.value.json()
+    assert make_settings(**params, melhor_envio_env="production").is_production
+
+
 def test_production_rejects_insecure_cookie() -> None:
     with pytest.raises(ValidationError, match="COOKIE_SECURE"):
         make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, cookie_secure=False)

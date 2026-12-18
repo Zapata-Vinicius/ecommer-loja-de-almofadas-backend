@@ -288,6 +288,8 @@ def create_order_label(
                 "Authorized NF-e is required before creating shipping label",
             )
 
+        if record.manual_tracking_at is not None:
+            raise _error(409, "manual_tracking_registered", "Manual tracking already registered")
         if record.label_status == LabelStatus.CREATED and record.tracking_code:
             db.commit()
             return AdminShipmentInvoiceResponse.from_model(record)
@@ -325,6 +327,9 @@ def update_order_fulfillment(
     *,
     order_id: uuid.UUID,
     target_status: FulfillmentStatus,
+    admin_id: uuid.UUID,
+    tracking_code: str | None = None,
+    tracking_carrier: str | None = None,
 ) -> AdminOrderDetailResponse:
     try:
         order = db.scalar(
@@ -363,6 +368,17 @@ def update_order_fulfillment(
 
         if target_status == FulfillmentStatus.SHIPPED:
             record = order.shipment_and_invoice
+            if tracking_code:
+                if record is None:
+                    record = ShipmentAndInvoice(order=order)
+                    db.add(record)
+                elif record.tracking_code or record.label_status == LabelStatus.CREATED:
+                    raise _error(409, "tracking_already_registered", "Tracking already registered")
+                record.tracking_code = tracking_code
+                record.tracking_carrier = tracking_carrier
+                record.manual_tracking_by = admin_id
+                record.manual_tracking_at = func.now()
+                record.shipping_provider = "manual"
             if record is None or not record.tracking_code:
                 raise _error(
                     status.HTTP_409_CONFLICT,

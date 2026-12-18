@@ -28,6 +28,8 @@ from app.services.shipping import (
     ShippingError,
     ShippingItemDimensions,
     ShippingProvider,
+    ShippingRateLimitError,
+    aggregate_items,
     get_shipping_provider,
 )
 from app.services.storage_service import (
@@ -82,7 +84,8 @@ def validate_idempotency_key(raw_key: str | None) -> str | None:
 
 def compute_order_request_hash(payload: OrderCreate) -> str:
     canonical = json.dumps(
-        payload.model_dump(mode="json"),
+        # O alias já foi normalizado para o campo presente nos hashes pré-Etapa 10.
+        payload.model_dump(mode="json", exclude={"shipping_service_id"}),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -282,6 +285,53 @@ def _resolve_existing_idempotency(
     return get_order_for_user(db, user=user, order_id=existing.order_id)
 
 
+def _shipping_snapshot(
+    db: Session, payload: OrderCreate, user_id: uuid.UUID,
+    variant_ids: list[uuid.UUID], *, lock: bool,
+) -> tuple[Address, dict[uuid.UUID, tuple[ProductVariant, Product]], list[ShippingItemDimensions]]:
+    address = db.scalar(
+        select(Address).where(Address.id == payload.address_id, Address.user_id == user_id)
+        .execution_options(populate_existing=True)
+    )
+    if address is None:
+        raise _unprocessable("invalid_address", "Invalid address")
+
+    stmt = (
+        select(ProductVariant, Product)
+        .join(Product, Product.id == ProductVariant.product_id)
+        .where(ProductVariant.id.in_(variant_ids))
+        .order_by(ProductVariant.id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update(of=ProductVariant)
+    variants = {v.id: (v, p) for v, p in db.execute(stmt)}
+    dimensions = []
+    for index, item in enumerate(payload.items):
+        pair = variants.get(item.variant_id)
+        if (
+            pair is None or pair[0].product_id != item.product_id
+            or not pair[0].active or not pair[1].active
+        ):
+            raise _unprocessable(
+                "product_unavailable", "Product/variant unavailable", item_index=index
+            )
+        variant, product = pair
+        _validate_print_mode(product, item.custom_file_key, index)
+        dimensions.append(
+            ShippingItemDimensions(
+                variant_id=variant.id,
+                quantity=item.quantity,
+                weight_grams=variant.weight_grams,
+                height_cm=variant.height_cm,
+                width_cm=variant.width_cm,
+                length_cm=variant.length_cm,
+                unit_price_cents=variant.price_cents,
+            )
+        )
+    return address, variants, aggregate_items(dimensions)
+
+
 def create_order_with_idempotency(
     db: Session,
     *,
@@ -303,119 +353,55 @@ def create_order_with_idempotency(
         if existing_order is not None:
             return existing_order, True
 
-    # 1) Validações sem lock (inclui I/O no storage e cotação de frete).
+    # Validações sem lock (inclui I/O no storage e cotação de frete).
     _validate_and_check_files(payload, user=user, storage=storage)
 
-    address = db.scalar(
-        select(Address).where(
-            Address.id == payload.address_id, Address.user_id == user.id
-        )
-    )
-    if address is None:
-        raise _unprocessable("invalid_address", "Invalid address")
-
+    user_id = user.id
     variant_ids = sorted({item.variant_id for item in payload.items})
-    preview_rows = db.execute(
-        select(ProductVariant, Product)
-        .join(Product, Product.id == ProductVariant.product_id)
-        .where(ProductVariant.id.in_(variant_ids))
-    ).all()
-    preview_map: dict[uuid.UUID, tuple[ProductVariant, Product]] = {
-        variant.id: (variant, product) for variant, product in preview_rows
-    }
-
-    items_with_dimensions: list[ShippingItemDimensions] = []
-    for index, item in enumerate(payload.items):
-        pair = preview_map.get(item.variant_id)
-        if (
-            pair is None
-            or pair[0].product_id != item.product_id
-            or pair[0].active is not True
-            or pair[1].active is not True
-        ):
-            raise _unprocessable(
-                "product_unavailable",
-                "Product/variant unavailable",
-                item_index=index,
-            )
-        _validate_print_mode(pair[1], item.custom_file_key, index)
-        variant = pair[0]
-        items_with_dimensions.append(
-            ShippingItemDimensions(
-                variant_id=variant.id,
-                quantity=item.quantity,
-                weight_grams=variant.weight_grams,
-                height_cm=variant.height_cm,
-                width_cm=variant.width_cm,
-                length_cm=variant.length_cm,
-            )
-        )
-
-    # Recálculo de frete no servidor fora do FOR UPDATE.
     try:
-        shipping_options = provider.quote_shipping(
-            items_with_dimensions, address.zip_code.replace("-", "")
+        address, _, dimensions = _shipping_snapshot(
+            db, payload, user_id, variant_ids, lock=False
         )
-    except ShippingError as exc:
-        raise _error(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "shipping_unavailable",
-            "Shipping provider temporarily unavailable",
-        ) from exc
+        for attempt in range(2):
+            dest = address.zip_code.replace("-", "")
+            # Somente valores imutáveis atravessam o rollback. Não acessar ORM no HTTP.
+            db.rollback()
+            try:
+                options = provider.quote_shipping(dimensions, dest)
+            except ShippingRateLimitError as exc:
+                raise _error(429, "shipping_rate_limited", "Shipping rate limit exceeded") from exc
+            except ShippingError as exc:
+                raise _error(
+                    503, "shipping_provider_unavailable", "Shipping provider temporarily unavailable"
+                ) from exc
 
-    selected_shipping = next(
-        (opt for opt in shipping_options if opt.service_code == payload.shipping_service_code),
-        None,
-    )
-    if selected_shipping is None:
-        raise _unprocessable(
-            "invalid_shipping_service",
-            "Selected shipping_service_code is not available",
-        )
-
-    try:
-        # 2) Leitura sob lock determinístico para validar disponibilidade atual.
-        rows = db.execute(
-            select(ProductVariant, Product)
-            .join(Product, Product.id == ProductVariant.product_id)
-            .where(ProductVariant.id.in_(variant_ids))
-            .order_by(ProductVariant.id)
-            .with_for_update(of=ProductVariant)
-            .execution_options(populate_existing=True)
-        ).all()
-        locked: dict[uuid.UUID, tuple[ProductVariant, Product]] = {
-            variant.id: (variant, product) for variant, product in rows
-        }
-
-        # A concurrent retry may have waited on the same variants.
-        if validated_key is not None and request_hash is not None:
-            existing_order = _resolve_existing_idempotency(
-                db, user=user, key=validated_key, request_hash=request_hash
+            address, locked, current = _shipping_snapshot(
+                db, payload, user_id, variant_ids, lock=True
             )
-            if existing_order is not None:
-                order_id = existing_order.id
-                db.rollback()
-                return get_order_for_user(db, user=user, order_id=order_id), True
-
-        # 3) Revalidação sob lock + agregação de quantidade.
-        requested: dict[uuid.UUID, int] = defaultdict(int)
-        for index, item in enumerate(payload.items):
-            pair = locked.get(item.variant_id)
-            if (
-                pair is None
-                or pair[0].product_id != item.product_id
-                or pair[0].active is not True
-                or pair[1].active is not True
-            ):
-                raise _unprocessable(
-                    "product_unavailable",
-                    "Product/variant unavailable",
-                    item_index=index,
+            if validated_key is not None and request_hash is not None:
+                existing_order = _resolve_existing_idempotency(
+                    db, user=user, key=validated_key, request_hash=request_hash
                 )
-            _validate_print_mode(pair[1], item.custom_file_key, index)
-            requested[item.variant_id] += item.quantity
+                if existing_order is not None:
+                    order_id = existing_order.id
+                    db.rollback()
+                    return get_order_for_user(db, user=user, order_id=order_id), True
 
-        # 4) Valida disponibilidade de estoque sem baixar antes do pagamento (NULL = sob encomenda).
+            if current == dimensions and address.zip_code.replace("-", "") == dest:
+                break
+            if attempt:
+                raise _error(409, "shipping_quote_changed", "Shipping data changed; retry checkout")
+            dimensions = current
+
+        selected_shipping = next(
+            (opt for opt in options if payload.shipping_service_id in (opt.service_id, opt.service_code)),
+            None,
+        )
+        if selected_shipping is None:
+            raise _unprocessable("invalid_shipping_service", "Selected shipping service is not available")
+        requested = {item.variant_id: item.quantity for item in current}
+
+        # Valida disponibilidade de estoque sem baixar antes do pagamento (NULL = sob encomenda).
         for variant_id in variant_ids:
             variant, _ = locked[variant_id]
             qty = requested[variant_id]
@@ -424,7 +410,7 @@ def create_order_with_idempotency(
             if variant.stock_qty < qty:
                 raise _insufficient_stock(variant, qty)
 
-        # 5) Valores calculados no servidor, em centavos.
+        # Valores calculados no servidor, em centavos.
         shipping_cents = selected_shipping.price_cents
         order = Order(
             user_id=user.id,
@@ -432,8 +418,11 @@ def create_order_with_idempotency(
             subtotal_cents=0,
             shipping_cents=shipping_cents,
             total_cents=0,
+            shipping_provider=selected_shipping.provider,
+            shipping_service_id=selected_shipping.service_id,
             shipping_service_code=selected_shipping.service_code,
             shipping_service_name=selected_shipping.service_name,
+            shipping_carrier=selected_shipping.carrier,
             shipping_estimated_days=selected_shipping.estimated_days,
             payment_status=PaymentStatus.PENDING,
             fulfillment_status=FulfillmentStatus.PENDING_PAYMENT,
@@ -465,7 +454,7 @@ def create_order_with_idempotency(
         order.subtotal_cents = subtotal
         order.total_cents = total
 
-        # 6) Persistência atômica (pedido + chave de idempotência na mesma transação).
+        # Persistência atômica (pedido + chave de idempotência na mesma transação).
         db.add(order)
         if validated_key is not None and request_hash is not None:
             db.flush()

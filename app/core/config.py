@@ -3,7 +3,14 @@ import re
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    Field,
+    ModelWrapValidatorHandler,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Ambientes em que configurações relaxadas (cookie sem Secure) são aceitas.
@@ -90,11 +97,20 @@ class Settings(BaseSettings):
     upload_max_size_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 
     # Provedores externos (isolados em app/services/ com implementação Mock inicial)
-    shipping_provider: Literal["mock"] = "mock"
+    shipping_provider: Literal["mock", "melhorenvio"] = "mock"
     invoice_provider: Literal["mock", "bling"] = "mock"
     payment_provider: Literal["mock", "mercadopago", "asaas", "stripe"] = "mock"
     payment_webhook_secret: SecretStr = Field(
         default=SecretStr(DEFAULT_MOCK_WEBHOOK_SECRET)
+    )
+
+    # Melhor Envio (Cotação real de frete)
+    melhor_envio_env: Literal["sandbox", "production"] = "sandbox"
+    melhor_envio_token: SecretStr | None = None
+    melhor_envio_origin_cep: str | None = None
+    melhor_envio_user_agent: str | None = None
+    melhor_envio_allowed_services: Annotated[list[str], NoDecode] = Field(
+        default_factory=list, validate_default=False
     )
 
     # Mercado Pago (Checkout Pro)
@@ -138,10 +154,54 @@ class Settings(BaseSettings):
     def _normalize_cookie_domain(cls, value: str | None) -> str | None:
         return (value or "").strip() or None
 
-    @field_validator("mercadopago_env", mode="before")
+    @field_validator("mercadopago_env", "shipping_provider", "melhor_envio_env", mode="before")
     @classmethod
-    def _normalize_mercadopago_env(cls, value: str) -> str:
+    def _normalize_lowercase_enums(cls, value: str) -> str:
         return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("melhor_envio_origin_cep", mode="before")
+    @classmethod
+    def _normalize_melhor_envio_origin_cep(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().replace("-", "")
+        return normalized or None
+
+    @field_validator("melhor_envio_user_agent", mode="before")
+    @classmethod
+    def _normalize_melhor_envio_user_agent(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.isascii() or not value.isprintable():
+            raise ValueError("MELHOR_ENVIO_USER_AGENT deve conter apenas ASCII imprimível.")
+        normalized = value.strip()
+        return normalized or None
+
+    @field_validator("melhor_envio_allowed_services", mode="before")
+    @classmethod
+    def _parse_melhor_envio_allowed_services(
+        cls, value: str | list[str | int] | None
+    ) -> list[str]:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            raw = value.strip()
+            parsed = json.loads(raw) if raw.startswith("[") else raw.split(",")
+        elif isinstance(value, list):
+            parsed = value
+        else:
+            raise ValueError("MELHOR_ENVIO_ALLOWED_SERVICES deve ser uma lista de IDs.")
+        if not isinstance(parsed, list) or not parsed:
+            raise ValueError("MELHOR_ENVIO_ALLOWED_SERVICES exige ao menos um ID.")
+        result: list[str] = []
+        for item in parsed:
+            if isinstance(item, bool) or not isinstance(item, (str, int)):
+                raise ValueError("MELHOR_ENVIO_ALLOWED_SERVICES deve conter apenas IDs válidos.")
+            service_id = str(item).strip()
+            if not re.fullmatch(r"[1-9][0-9]{0,63}", service_id):
+                raise ValueError("MELHOR_ENVIO_ALLOWED_SERVICES exige IDs inteiros positivos.")
+            result.append(service_id)
+        return result
 
     @field_validator("frontend_url", "backend_public_url", mode="before")
     @classmethod
@@ -154,6 +214,24 @@ class Settings(BaseSettings):
             raise ValueError("COOKIE_SAMESITE=none exige COOKIE_SECURE=true.")
 
         errors: list[str] = []
+        if self.shipping_provider == "melhorenvio":
+            if (
+                self.is_production
+                and self.environment_name != "staging"
+                and self.melhor_envio_env != "production"
+            ):
+                errors.append("MELHOR_ENVIO_ENV deve ser 'production' em produção.")
+            me_token = self.melhor_envio_token
+            if me_token is None or not me_token.get_secret_value().strip():
+                errors.append("MELHOR_ENVIO_TOKEN é obrigatório para Melhor Envio.")
+            if not self.melhor_envio_origin_cep or not re.fullmatch(
+                r"\d{8}", self.melhor_envio_origin_cep
+            ):
+                errors.append(
+                    "MELHOR_ENVIO_ORIGIN_CEP é obrigatório e deve conter 8 dígitos numéricos."
+                )
+            if not self.melhor_envio_user_agent:
+                errors.append("MELHOR_ENVIO_USER_AGENT é obrigatório para Melhor Envio.")
         if self.payment_provider == "mercadopago":
             token = self.mercadopago_access_token
             if token is None or not token.get_secret_value().strip():
@@ -243,6 +321,19 @@ class Settings(BaseSettings):
                 f"Configuração inválida para ENVIRONMENT={self.environment_name!r}: " + " | ".join(errors)
             )
         return self
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _hide_settings_inputs(
+        cls, data: object, handler: ModelWrapValidatorHandler["Settings"]
+    ) -> "Settings":
+        # Erros de modelo incluem o dicionário bruto anterior à conversão para SecretStr.
+        try:
+            return handler(data)
+        except ValidationError as exc:
+            raise ValidationError.from_exception_data(
+                cls.__name__, exc.errors(include_input=False, include_url=False), hide_input=True
+            ) from None
 
     def _has_public_backend_url(self) -> bool:
         try:

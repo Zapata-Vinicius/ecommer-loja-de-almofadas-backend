@@ -539,6 +539,38 @@ def test_create_label_success_idempotency_and_error_recovery(
 # --------------------------------------------------------------------------- #
 
 
+def test_manual_tracking_is_admin_only_atomic_and_audited(
+    db: Session, customer: Customer, admin_client: TestClient, storage: LocalStorageAdapter
+) -> None:
+    order = create_order_for_customer(db, customer, storage, paid=True)
+    path = f"/api/v1/admin/orders/{order['id']}"
+    url = path + "/fulfillment"
+    body = {"fulfillment_status": "SHIPPED", "tracking_code": " BR123456789BR ",
+            "tracking_carrier": "Correios"}
+    assert customer.client.patch(url, json=body).status_code == 403
+    assert admin_client.patch(url, json=body).status_code == 409
+    ready = {"fulfillment_status": "READY_TO_SHIP"}
+    assert admin_client.patch(url, json={**body, **ready}).status_code == 422
+    assert admin_client.patch(url, json=ready).status_code == 200
+    for invalid in (" ", "A\nB", "x" * 121):
+        assert admin_client.patch(url, json={**body, "tracking_code": invalid}).status_code == 422
+    response = admin_client.patch(url, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["fulfillment_status"] == "SHIPPED"
+    record = response.json()["shipment_and_invoice"]
+    assert record["tracking_code"] == "BR123456789BR"
+    assert record["tracking_carrier"] == "Correios"
+    assert record["manual_tracking_by"] and record["manual_tracking_at"]
+    assert record["shipping_provider"] == "manual"
+    assert not record["has_label_pdf"]
+    assert admin_client.patch(url, json=body).status_code == 409
+    assert admin_client.post(path + "/issue-nfe").status_code == 200
+    assert admin_client.post(path + "/create-label").status_code == 409
+    saved = admin_client.get(path).json()["shipment_and_invoice"]
+    assert saved["tracking_code"] == record["tracking_code"]
+    assert saved["manual_tracking_at"] == record["manual_tracking_at"]
+
+
 def test_fulfillment_state_machine_and_tracking_requirement(
     db: Session,
     admin_client: TestClient,
@@ -592,6 +624,12 @@ def test_fulfillment_state_machine_and_tracking_requirement(
     assert admin_client.post(f"/api/v1/admin/orders/{oid}/create-label").status_code == 200
 
     # READY_TO_SHIP -> SHIPPED agora funciona
+    conflict = admin_client.patch(
+        f"/api/v1/admin/orders/{oid}/fulfillment",
+        json={"fulfillment_status": "SHIPPED", "tracking_code": "OTHER"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "tracking_already_registered"
     shipped = admin_client.patch(
         f"/api/v1/admin/orders/{oid}/fulfillment",
         json={"fulfillment_status": "SHIPPED"},

@@ -63,6 +63,10 @@ class ShipmentAndInvoice(Base):
     )
     label_pdf_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     tracking_code: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    tracking_carrier: Mapped[str | None] = mapped_column(String(120))
+    # Snapshot do operador preservado mesmo se a conta administrativa for removida.
+    manual_tracking_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    manual_tracking_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

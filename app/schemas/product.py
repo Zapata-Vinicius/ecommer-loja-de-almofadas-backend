@@ -16,6 +16,8 @@ from app.models.product import PrintMode, Product, ProductImage, ProductType
 from app.services.storage.r2 import build_r2_public_url
 
 SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+MAX_VARIANT_WEIGHT_GRAMS = 100_000
+MAX_VARIANT_DIMENSION_CM = 300
 
 
 def _normalize_and_validate_slug(value: str) -> str:
@@ -82,10 +84,10 @@ class ProductVariantCreate(BaseModel):
     attributes: dict[str, Any]
     price_cents: StrictInt = Field(gt=0)
     stock_qty: StrictInt | None = Field(default=None, ge=0)
-    weight_grams: StrictInt = Field(gt=0)
-    height_cm: StrictInt = Field(gt=0)
-    width_cm: StrictInt = Field(gt=0)
-    length_cm: StrictInt = Field(gt=0)
+    weight_grams: StrictInt = Field(gt=0, le=MAX_VARIANT_WEIGHT_GRAMS)
+    height_cm: StrictInt = Field(gt=0, le=MAX_VARIANT_DIMENSION_CM)
+    width_cm: StrictInt = Field(gt=0, le=MAX_VARIANT_DIMENSION_CM)
+    length_cm: StrictInt = Field(gt=0, le=MAX_VARIANT_DIMENSION_CM)
     active: bool = True
 
     @field_validator("sku")
@@ -101,10 +103,10 @@ class ProductVariantUpdate(PartialUpdate):
     attributes: dict[str, Any] | None = None
     price_cents: StrictInt | None = Field(default=None, gt=0)
     stock_qty: StrictInt | None = Field(default=None, ge=0)
-    weight_grams: StrictInt | None = Field(default=None, gt=0)
-    height_cm: StrictInt | None = Field(default=None, gt=0)
-    width_cm: StrictInt | None = Field(default=None, gt=0)
-    length_cm: StrictInt | None = Field(default=None, gt=0)
+    weight_grams: StrictInt | None = Field(default=None, gt=0, le=MAX_VARIANT_WEIGHT_GRAMS)
+    height_cm: StrictInt | None = Field(default=None, gt=0, le=MAX_VARIANT_DIMENSION_CM)
+    width_cm: StrictInt | None = Field(default=None, gt=0, le=MAX_VARIANT_DIMENSION_CM)
+    length_cm: StrictInt | None = Field(default=None, gt=0, le=MAX_VARIANT_DIMENSION_CM)
     active: bool | None = None
 
     @field_validator("sku")

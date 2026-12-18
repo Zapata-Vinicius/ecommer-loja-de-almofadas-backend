@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 MOCK_PAC_OPTION = ShippingOption(
     service_code="mock_pac",
+    service_id="mock_pac",
     service_name="PAC (Mock)",
+    carrier="Correios (Mock)",
     price_cents=1990,
     estimated_days=7,
     provider="mock",
@@ -23,7 +25,9 @@ MOCK_PAC_OPTION = ShippingOption(
 
 MOCK_SEDEX_OPTION = ShippingOption(
     service_code="mock_sedex",
+    service_id="mock_sedex",
     service_name="SEDEX (Mock)",
+    carrier="Correios (Mock)",
     price_cents=3490,
     estimated_days=2,
     provider="mock",

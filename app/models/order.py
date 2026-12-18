@@ -80,8 +80,11 @@ class Order(Base):
     subtotal_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     shipping_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     total_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    shipping_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    shipping_service_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     shipping_service_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     shipping_service_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    shipping_carrier: Mapped[str | None] = mapped_column(String(120), nullable=True)
     shipping_estimated_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payment_status: Mapped[PaymentStatus] = mapped_column(
         SAEnum(

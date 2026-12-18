@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 import uuid
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.order import FulfillmentStatus, Order, PaymentStatus
 from app.models.shipment_invoice import LabelStatus, NfeStatus, ShipmentAndInvoice
@@ -27,6 +27,9 @@ class AdminShipmentInvoiceResponse(BaseModel):
     shipping_provider: str | None
     label_status: LabelStatus
     tracking_code: str | None
+    tracking_carrier: str | None
+    manual_tracking_by: uuid.UUID | None
+    manual_tracking_at: datetime | None
     has_label_pdf: bool
     last_error: str | None
     updated_at: datetime
@@ -41,6 +44,9 @@ class AdminShipmentInvoiceResponse(BaseModel):
             shipping_provider=record.shipping_provider,
             label_status=record.label_status,
             tracking_code=record.tracking_code,
+            tracking_carrier=record.tracking_carrier,
+            manual_tracking_by=record.manual_tracking_by,
+            manual_tracking_at=record.manual_tracking_at,
             has_label_pdf=bool(record.label_pdf_url),
             last_error=record.last_error,
             updated_at=record.updated_at,
@@ -80,8 +86,11 @@ class AdminOrderDetailResponse(BaseModel):
     subtotal_cents: int
     shipping_cents: int
     total_cents: int
+    shipping_provider: str | None = None
+    shipping_service_id: str | None = None
     shipping_service_code: str | None
     shipping_service_name: str | None
+    shipping_carrier: str | None = None
     shipping_estimated_days: int | None
     shipping_address: dict[str, Any] = Field(
         validation_alias="shipping_address_snapshot"
@@ -108,8 +117,11 @@ class AdminOrderDetailResponse(BaseModel):
             subtotal_cents=order.subtotal_cents,
             shipping_cents=order.shipping_cents,
             total_cents=order.total_cents,
+            shipping_provider=order.shipping_provider,
+            shipping_service_id=order.shipping_service_id,
             shipping_service_code=order.shipping_service_code,
             shipping_service_name=order.shipping_service_name,
+            shipping_carrier=order.shipping_carrier,
             shipping_estimated_days=order.shipping_estimated_days,
             shipping_address_snapshot=order.shipping_address_snapshot,
             created_at=order.created_at,
@@ -121,6 +133,18 @@ class AdminOrderDetailResponse(BaseModel):
 
 
 class FulfillmentUpdateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     fulfillment_status: FulfillmentStatus
+    tracking_code: str | None = Field(
+        default=None, max_length=120, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$"
+    )
+    tracking_carrier: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def validate_manual_tracking(self) -> "FulfillmentUpdateRequest":
+        if self.tracking_code and self.fulfillment_status != FulfillmentStatus.SHIPPED:
+            raise ValueError("Manual tracking is only allowed when shipping")
+        if self.tracking_carrier and (not self.tracking_code or not self.tracking_carrier.isprintable()):
+            raise ValueError("Carrier must be printable and requires a tracking code")
+        return self

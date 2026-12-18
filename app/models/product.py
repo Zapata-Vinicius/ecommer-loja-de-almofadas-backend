@@ -92,6 +92,18 @@ class ProductVariant(Base):
         CheckConstraint(
             "stock_qty IS NULL OR stock_qty >= 0", name="stock_qty_non_negative"
         ),
+        CheckConstraint(
+            "weight_grams > 0 AND weight_grams <= 100000", name="weight_grams_range"
+        ),
+        CheckConstraint(
+            "height_cm > 0 AND height_cm <= 300", name="height_cm_range"
+        ),
+        CheckConstraint(
+            "width_cm > 0 AND width_cm <= 300", name="width_cm_range"
+        ),
+        CheckConstraint(
+            "length_cm > 0 AND length_cm <= 300", name="length_cm_range"
+        ),
         UniqueConstraint(
             "id", "product_id", name="uq_product_variants_id_product_id"
         ),
