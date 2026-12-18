@@ -208,6 +208,31 @@ def test_preference_sends_exact_amount_and_shipping(
     assert model.mp_checkout_url == preference["checkout_url"]
 
 
+@pytest.mark.parametrize(
+    ("origin", "expected"),
+    [
+        ("https://outra.example.com:443", "https://outra.example.com"),
+        ("http://localhost:3001", "http://localhost:3001"),
+        ("http://testserver", FRONTEND_URL),
+    ],
+)
+def test_checkout_return_origin(db, customer, mp, monkeypatch, origin, expected) -> None:
+    monkeypatch.setattr(settings, "cors_origins", ["https://outra.example.com/"])
+    order, _ = _order(db, customer)
+    response = customer.client.post(
+        PREFERENCE_ROUTE, json={"order_id": order["id"]}, headers={"Origin": origin}
+    )
+    assert response.status_code == 200, response.text
+    assert _preference(customer, order) == response.json()
+    payload, = mp.preferences
+    assert payload["back_urls"] == {
+        status: f"{expected}/checkout/{path}?order_id={order['id']}"
+        for status, path in (("success", "sucesso"), ("pending", "pendente"), ("failure", "erro"))
+    }
+    assert payload.get("auto_return") == ("approved" if expected.startswith("https://") else None)
+    assert payload["notification_url"] == f"{BACKEND_URL}{WEBHOOK_ROUTE}"
+
+
 def test_local_sandbox_omits_notification_url(db, customer, mp, monkeypatch, caplog) -> None:
     monkeypatch.setattr(settings, "frontend_url", "http://localhost:3001")
     monkeypatch.setattr(settings, "backend_public_url", "http://localhost:8000")

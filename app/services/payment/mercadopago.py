@@ -186,7 +186,9 @@ class MercadoPagoPaymentProvider:
             "Content-Type": "application/json",
         }
 
-    def build_preference_payload(self, order: "Order") -> dict[str, Any]:
+    def build_preference_payload(
+        self, order: "Order", *, frontend_url: str | None = None
+    ) -> dict[str, Any]:
         if not order.items:
             raise PaymentError("Order has no items")
 
@@ -217,14 +219,15 @@ class MercadoPagoPaymentProvider:
                 "currency_id": "BRL",
             })
 
-        if self._frontend_url:
+        effective_frontend_url = (frontend_url or self._frontend_url).strip().rstrip("/")
+        if effective_frontend_url:
             order_id_str = str(order.id)
             payload["back_urls"] = {
-                "success": f"{self._frontend_url}/checkout/sucesso?order_id={order_id_str}",
-                "pending": f"{self._frontend_url}/checkout/pendente?order_id={order_id_str}",
-                "failure": f"{self._frontend_url}/checkout/erro?order_id={order_id_str}",
+                "success": f"{effective_frontend_url}/checkout/sucesso?order_id={order_id_str}",
+                "pending": f"{effective_frontend_url}/checkout/pendente?order_id={order_id_str}",
+                "failure": f"{effective_frontend_url}/checkout/erro?order_id={order_id_str}",
             }
-            if self._frontend_url.lower().startswith("https://"):
+            if effective_frontend_url.lower().startswith("https://"):
                 payload["auto_return"] = "approved"
 
         if self._backend_public_url and self._backend_public_url.lower().startswith("https://"):
@@ -271,10 +274,12 @@ class MercadoPagoPaymentProvider:
             raise MercadoPagoUnavailable("Mercado Pago temporarily unavailable")
         raise PaymentError("Mercado Pago rejected the request")
 
-    def create_preference(self, order: "Order") -> MercadoPagoPreferenceResult:
+    def create_preference(
+        self, order: "Order", *, frontend_url: str | None = None
+    ) -> MercadoPagoPreferenceResult:
         response = self._request(
             "POST", "/checkout/preferences", operation="create_preference",
-            payload=self.build_preference_payload(order),
+            payload=self.build_preference_payload(order, frontend_url=frontend_url),
         )
         data = self._response_object(response, operation="create_preference")
         return self._read_preference(data)

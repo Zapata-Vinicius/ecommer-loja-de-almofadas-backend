@@ -319,6 +319,7 @@ def create_mercadopago_preference(
     user: User,
     order_id: uuid.UUID,
     mp_provider: MercadoPagoPaymentProvider | None = None,
+    return_frontend_url: str | None = None,
 ) -> MercadoPagoPreferenceResponse:
     provider = mp_provider or get_mercadopago_provider()
     try:
@@ -346,7 +347,7 @@ def create_mercadopago_preference(
         preference = (
             provider.fetch_preference(preference_id, order)
             if preference_id
-            else provider.create_preference(order)
+            else provider.create_preference(order, frontend_url=return_frontend_url)
         )
 
         order = _payable_order(db.scalar(owned_order))

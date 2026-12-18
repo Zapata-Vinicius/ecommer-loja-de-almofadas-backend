@@ -38,6 +38,17 @@ def _origin(value: str, *, allow_path: bool = False) -> tuple[str, str, int] | N
         return None
 
 
+def trusted_request_origin(request: Request) -> str | None:
+    origins = request.headers.getlist("origin")
+    origin = _origin(origins[0]) if len(origins) == 1 else None
+    if origin is None:
+        return None
+    for configured in allowed_origins():
+        if _origin(configured) == origin:
+            return configured.rstrip("/")
+    return None
+
+
 def _origin_error(request: Request) -> str | None:
     trusted = {origin for value in allowed_origins() if (origin := _origin(value))}
     server_origin = _origin(f"{request.url.scheme}://{request.url.netloc}")
