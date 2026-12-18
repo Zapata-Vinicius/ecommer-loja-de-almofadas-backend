@@ -282,20 +282,19 @@ def test_list_admin_orders_filters_and_pagination(
     )
     order_alice_paid = create_order_for_customer(db, alice, storage, paid=True)
 
-    # Listagem completa (newest first)
+    # Listagem padrão oculta pedidos PENDING abandonados (newest first)
     all_resp = admin_client.get("/api/v1/admin/orders")
     assert all_resp.status_code == 200
     all_body = all_resp.json()
-    assert all_body["total"] == 3
+    assert all_body["total"] == 2
     assert [o["id"] for o in all_body["items"]] == [
         order_alice_paid["id"],
         order_bob_paid["id"],
-        order_alice_pending["id"],
     ]
 
     # Paginação
     page = admin_client.get("/api/v1/admin/orders", params={"limit": 1, "offset": 1}).json()
-    assert page["total"] == 3
+    assert page["total"] == 2
     assert [o["id"] for o in page["items"]] == [order_bob_paid["id"]]
     assert page["items"][0]["has_custom_items"] is True
     assert page["items"][0]["item_count"] == 3
@@ -314,10 +313,10 @@ def test_list_admin_orders_filters_and_pagination(
 
     # Busca q por UUID exato
     by_id = admin_client.get(
-        "/api/v1/admin/orders", params={"q": order_alice_pending["id"]}
+        "/api/v1/admin/orders", params={"q": order_alice_paid["id"]}
     ).json()
     assert by_id["total"] == 1
-    assert by_id["items"][0]["id"] == order_alice_pending["id"]
+    assert by_id["items"][0]["id"] == order_alice_paid["id"]
 
 
 def test_get_admin_order_detail_includes_customer_items_and_hides_raw_storage_keys(
@@ -375,6 +374,21 @@ def test_issue_nfe_requires_paid_order(
     resp = admin_client.post(f"/api/v1/admin/orders/{order['id']}/issue-nfe")
     assert resp.status_code == 409
     assert resp.json()["detail"]["code"] == "order_not_paid"
+
+
+@pytest.mark.parametrize("endpoint", ["issue-nfe", "create-label"])
+def test_paid_order_with_fulfillment_hold_cannot_issue_documents(
+    db: Session, admin_client: TestClient, customer: Customer, storage: LocalStorageAdapter, endpoint: str
+) -> None:
+    order = create_order_for_customer(db, customer, storage, paid=True)
+    model = db.get(Order, uuid.UUID(order["id"]))
+    assert model is not None
+    model.fulfillment_status = FulfillmentStatus.ERROR
+    db.commit()
+
+    response = admin_client.post(f"/api/v1/admin/orders/{order['id']}/{endpoint}")
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "order_fulfillment_on_hold"
 
 
 def test_issue_nfe_success_and_idempotency(

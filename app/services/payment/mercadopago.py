@@ -316,9 +316,10 @@ class MercadoPagoPaymentProvider:
         preference_id = data.get("id")
         init_point = data.get("init_point")
         sandbox_init_point = data.get("sandbox_init_point")
-        checkout_url = (
-            sandbox_init_point if self._mp_env == "sandbox" else init_point
+        use_sandbox_url = (
+            self._mp_env == "sandbox" and not self._access_token.startswith("APP_USR-")
         )
+        checkout_url = sandbox_init_point if use_sandbox_url else init_point
 
         if not isinstance(preference_id, str) or not 0 < len(preference_id.strip()) <= 255:
             raise PaymentError("Mercado Pago response missing preference id")

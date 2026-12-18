@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.main import app
 from app.models.address import Address
-from app.models.order import Order
+from app.models.order import FulfillmentStatus, Order, PaymentStatus
 from app.models.product import PrintMode, Product, ProductType, ProductVariant
 from app.services.storage.local import LocalStorageAdapter
 from app.services.storage_service import get_storage_adapter_dep
@@ -207,6 +207,14 @@ def order_count(db: Session) -> int:
     return db.scalar(select(func.count()).select_from(Order)) or 0
 
 
+def mark_order_paid(db: Session, order_id: str) -> None:
+    order = db.get(Order, uuid.UUID(order_id))
+    assert order is not None
+    order.payment_status = PaymentStatus.PAID
+    order.fulfillment_status = FulfillmentStatus.PAID_IN_PRODUCTION
+    db.commit()
+
+
 # --------------------------------------------------------------------------- #
 # Auth / RBAC / IDOR
 # --------------------------------------------------------------------------- #
@@ -274,6 +282,12 @@ def test_list_returns_only_own_orders(
     variant = make_variant(db, stock_qty=None)
     id_a = post_order(a, addr_a, [item(variant)]).json()["id"]
     id_b = post_order(b, addr_b, [item(variant)]).json()["id"]
+
+    # Pedidos PENDING não aparecem em Meus Pedidos
+    assert a.client.get("/api/v1/orders").json()["items"] == []
+
+    mark_order_paid(db, id_a)
+    mark_order_paid(db, id_b)
 
     body_a = a.client.get("/api/v1/orders").json()
     assert [o["id"] for o in body_a["items"]] == [id_a]
@@ -695,19 +709,19 @@ def test_invalid_uuids_in_body_return_422(db: Session, customer: Customer) -> No
 # --------------------------------------------------------------------------- #
 
 
-def test_stock_is_decremented(db: Session, customer: Customer) -> None:
+def test_stock_is_not_decremented_before_payment(db: Session, customer: Customer) -> None:
     address = make_address(db, customer.id)
     variant = make_variant(db, stock_qty=5)
     assert post_order(customer, address, [item(variant, 3)]).status_code == 201
-    assert stock_of(db, variant) == 2
+    assert stock_of(db, variant) == 5
 
 
 def test_exact_stock_is_accepted(db: Session, customer: Customer) -> None:
     address = make_address(db, customer.id)
     variant = make_variant(db, stock_qty=2)
     assert post_order(customer, address, [item(variant, 2)]).status_code == 201
-    assert stock_of(db, variant) == 0
-    resp = post_order(customer, address, [item(variant, 1)])
+    assert stock_of(db, variant) == 2
+    resp = post_order(customer, address, [item(variant, 3)])
     assert resp.status_code == 409
 
 
@@ -739,7 +753,7 @@ def test_duplicate_variant_lines_are_aggregated_for_stock_check(
 
     ok = post_order(customer, address, [item(variant, 2), item(variant, 1)])
     assert ok.status_code == 201
-    assert stock_of(db, variant) == 0
+    assert stock_of(db, variant) == 3
 
 
 def test_made_to_order_null_stock_not_decremented(db: Session, customer: Customer) -> None:
@@ -773,10 +787,11 @@ def test_partial_failure_rolls_back_all_items(db: Session, customer: Customer) -
 def test_list_orders_newest_first_with_summary(db: Session, customer: Customer) -> None:
     address = make_address(db, customer.id)
     variant = make_variant(db, price_cents=100, stock_qty=None)
-    ids = [
-        post_order(customer, address, [item(variant, n)] * n).json()["id"]
-        for n in (1, 2, 3)
-    ]
+    ids = []
+    for n in (1, 2, 3):
+        order_id = post_order(customer, address, [item(variant, n)] * n).json()["id"]
+        mark_order_paid(db, order_id)
+        ids.append(order_id)
     body = customer.client.get("/api/v1/orders").json()
     assert [o["id"] for o in body["items"]] == list(reversed(ids))
     assert body["total"] == 3
@@ -785,14 +800,18 @@ def test_list_orders_newest_first_with_summary(db: Session, customer: Customer) 
     newest = body["items"][0]
     assert newest["item_count"] == 3
     assert newest["total_cents"] == 3 * 3 * 100 + 1990
-    assert newest["payment_status"] == "PENDING"
+    assert newest["payment_status"] == "PAID"
     assert "items" not in newest
 
 
 def test_list_pagination_limit_offset_and_total(db: Session, customer: Customer) -> None:
     address = make_address(db, customer.id)
     variant = make_variant(db, stock_qty=None)
-    ids = [post_order(customer, address, [item(variant)]).json()["id"] for _ in range(5)]
+    ids = []
+    for _ in range(5):
+        order_id = post_order(customer, address, [item(variant)]).json()["id"]
+        mark_order_paid(db, order_id)
+        ids.append(order_id)
     newest_first = list(reversed(ids))
 
     page1 = customer.client.get("/api/v1/orders", params={"limit": 2, "offset": 0}).json()
@@ -822,3 +841,65 @@ def test_list_query_bounds_return_422(customer: Customer, params: dict[str, Any]
 
 def test_list_limit_100_is_accepted(customer: Customer) -> None:
     assert customer.client.get("/api/v1/orders", params={"limit": 100}).status_code == 200
+
+
+# --------------------------------------------------------------------------- #
+# Exclusão de pedidos PENDING abandonados
+# --------------------------------------------------------------------------- #
+
+
+def test_cancel_draft_order_preserves_order_without_touching_stock(
+    db: Session, customer: Customer
+) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=5)
+    created = post_order(customer, address, [item(variant, 2)])
+    assert created.status_code == 201
+    order_id = created.json()["id"]
+    assert stock_of(db, variant) == 5
+
+    deleted = customer.client.delete(f"/api/v1/orders/{order_id}")
+    assert deleted.status_code == 204
+    assert stock_of(db, variant) == 5
+    assert order_count(db) == 1
+    assert customer.client.get(f"/api/v1/orders/{order_id}").json()["payment_status"] == "FAILED"
+    assert customer.client.delete(f"/api/v1/orders/{order_id}").status_code == 204
+
+
+def test_delete_other_customers_pending_order_returns_404(
+    db: Session, make_customer: Callable[[], Customer]
+) -> None:
+    owner, intruder = make_customer(), make_customer()
+    address = make_address(db, owner.id)
+    variant = make_variant(db, stock_qty=5)
+    order_id = post_order(owner, address, [item(variant, 1)]).json()["id"]
+
+    assert intruder.client.delete(f"/api/v1/orders/{order_id}").status_code == 404
+    assert order_count(db) == 1
+
+
+def test_delete_paid_order_returns_409(db: Session, customer: Customer) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=5)
+    order_id = post_order(customer, address, [item(variant, 1)]).json()["id"]
+    mark_order_paid(db, order_id)
+
+    resp = customer.client.delete(f"/api/v1/orders/{order_id}")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "order_not_deletable"
+    assert order_count(db) == 1
+
+
+def test_creating_new_order_preserves_previous_draft_for_same_customer(
+    db: Session, customer: Customer
+) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=5)
+    first_id = post_order(customer, address, [item(variant, 1)]).json()["id"]
+    second_id = post_order(customer, address, [item(variant, 2)]).json()["id"]
+
+    assert first_id != second_id
+    assert order_count(db) == 2
+    assert customer.client.get(f"/api/v1/orders/{first_id}").json()["payment_status"] == "PENDING"
+    assert customer.client.get(f"/api/v1/orders/{second_id}").status_code == 200
+    assert stock_of(db, variant) == 5

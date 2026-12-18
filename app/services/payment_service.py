@@ -1,6 +1,5 @@
 """Regras de negócio de pagamento, checkout e webhooks idempotentes (Etapa 4A)."""
 
-from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
@@ -16,7 +15,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.idempotency_key import IdempotencyKey, WEBHOOK_IDEMPOTENCY_PREFIX
 from app.models.order import FulfillmentStatus, Order, PaymentStatus
-from app.models.product import ProductVariant
 from app.models.user import User
 from app.schemas.payment import (
     CheckoutResponseSchema,
@@ -24,6 +22,7 @@ from app.schemas.payment import (
     MercadoPagoWebhookResponse,
     WebhookAckResponse,
 )
+from app.services.order_service import reserve_order_stock, restore_order_stock
 from app.services.payment import (
     MercadoPagoPaymentProvider,
     PaymentError,
@@ -88,24 +87,9 @@ def create_order_checkout(
             .options(selectinload(Order.items))
             .with_for_update()
         )
-        if order is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Order not found",
-            )
-        if order.payment_status != PaymentStatus.PENDING:
-            raise _error(
-                status.HTTP_409_CONFLICT,
-                "order_not_payable",
-                "Order is not pending payment",
-                payment_status=order.payment_status.value,
-            )
-
-        if order.mp_preference_id:
-            raise _error(
-                status.HTTP_409_CONFLICT, "payment_provider_conflict",
-                "Order already has a Mercado Pago preference",
-            )
+        order = _payable_order(order)
+        _check_payment_provider(order, payment_provider.provider_name)
+        reserve_order_stock(db, order)
         checkout = payment_provider.create_checkout(order)
         order.payment_provider = checkout.provider
         order.external_payment_id = checkout.external_payment_id
@@ -131,34 +115,6 @@ def create_order_checkout(
         checkout_url=checkout.checkout_url,
         pix_qr_code=checkout.pix_qr_code,
     )
-
-
-def _restore_order_stock(db: Session, order: Order) -> None:
-    qty_by_variant: dict[uuid.UUID, int] = defaultdict(int)
-    has_legacy_items = False
-    for item in order.items:
-        if item.reserved_stock_qty is None:
-            has_legacy_items = True
-        elif item.reserved_stock_qty:
-            qty_by_variant[item.variant_id] += item.reserved_stock_qty
-            item.reserved_stock_qty = 0
-
-    if has_legacy_items:
-        logger.warning("Order has items without a recorded stock reservation", extra={"order_id": str(order.id)})
-
-    variant_ids = sorted(qty_by_variant.keys())
-    if not variant_ids:
-        return
-
-    variants = db.scalars(
-        select(ProductVariant)
-        .where(ProductVariant.id.in_(variant_ids))
-        .order_by(ProductVariant.id)
-        .with_for_update()
-    ).all()
-    for variant in variants:
-        if variant.stock_qty is not None:
-            variant.stock_qty += qty_by_variant[variant.id]
 
 
 def process_payment_event(
@@ -199,17 +155,14 @@ def process_payment_event(
         target = event.status
 
         if current == PaymentStatus.PENDING and target == PaymentStatus.PAID:
-            order.payment_status = PaymentStatus.PAID
-            order.paid_at = event.paid_at or datetime.now(timezone.utc)
-            if order.fulfillment_status == FulfillmentStatus.PENDING_PAYMENT:
-                order.fulfillment_status = FulfillmentStatus.PAID_IN_PRODUCTION
+            _record_approved_payment(db, order, event.paid_at)
         elif current == PaymentStatus.PENDING and target == PaymentStatus.FAILED:
             order.payment_status = PaymentStatus.FAILED
-            _restore_order_stock(db, order)
+            restore_order_stock(db, order)
         elif current == PaymentStatus.PAID and target == PaymentStatus.REFUNDED:
             order.payment_status = PaymentStatus.REFUNDED
             if order.fulfillment_status in REFUND_RESTOCK_FULFILLMENT_STATUSES:
-                _restore_order_stock(db, order)
+                restore_order_stock(db, order)
         else:
             # Transição regressiva ou inválida (ex.: PAID->FAILED, FAILED->PAID):
             # ignora com 200 OK para evitar retries infinitos sem duplicar efeitos.
@@ -316,6 +269,37 @@ def _payable_order(order: Order | None) -> Order:
     return order
 
 
+def _check_payment_provider(order: Order, provider_name: str) -> None:
+    if order.payment_provider is not None and order.payment_provider != provider_name:
+        raise _error(
+            status.HTTP_409_CONFLICT,
+            "payment_provider_conflict",
+            "Order already has a checkout with another provider",
+        )
+
+
+def _record_approved_payment(
+    db: Session, order: Order, paid_at: datetime | None
+) -> None:
+    # A preference issued by an older deployment can still be paid.
+    try:
+        reserve_order_stock(db, order)
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_409_CONFLICT:
+            raise
+        logger.error(
+            "Approved payment has insufficient stock",
+            extra={"order_id": str(order.id), "stock_conflict": exc.detail},
+        )
+        order.fulfillment_status = FulfillmentStatus.ERROR
+    else:
+        if order.fulfillment_status == FulfillmentStatus.PENDING_PAYMENT:
+            order.fulfillment_status = FulfillmentStatus.PAID_IN_PRODUCTION
+
+    order.payment_status = PaymentStatus.PAID
+    order.paid_at = paid_at or datetime.now(timezone.utc)
+
+
 def _saved_preference(
     order: Order, provider: MercadoPagoPaymentProvider
 ) -> MercadoPagoPreferenceResponse | None:
@@ -338,11 +322,18 @@ def create_mercadopago_preference(
 ) -> MercadoPagoPreferenceResponse:
     provider = mp_provider or get_mercadopago_provider()
     try:
-        owned_order = select(Order).where(Order.id == order_id, Order.user_id == user.id)
-        order = _payable_order(db.scalar(owned_order.options(selectinload(Order.items))))
+        owned_order = (
+            select(Order)
+            .where(Order.id == order_id, Order.user_id == user.id)
+            .options(selectinload(Order.items))
+            .with_for_update()
+        )
+        order = _payable_order(db.scalar(owned_order))
+        _check_payment_provider(order, provider.provider_name)
         saved = _saved_preference(order, provider)
         if saved is not None:
-            db.rollback()
+            reserve_order_stock(db, order)
+            db.commit()
             return saved
 
         # Keep the loaded snapshots for the provider and release the database connection.
@@ -358,7 +349,9 @@ def create_mercadopago_preference(
             else provider.create_preference(order)
         )
 
-        order = _payable_order(db.scalar(owned_order.with_for_update()))
+        order = _payable_order(db.scalar(owned_order))
+        _check_payment_provider(order, provider.provider_name)
+        reserve_order_stock(db, order)
         saved = _saved_preference(order, provider)
         if saved is None:
             order.payment_provider = provider.provider_name
@@ -553,13 +546,11 @@ def _apply_mercadopago_status(
 ) -> str | None:
     current = order.payment_status
     if payment.status == "approved":
-        if current == PaymentStatus.PENDING:
+        if current in (PaymentStatus.PENDING, PaymentStatus.FAILED) and order.mp_payment_id is None:
+            # A different payment attempt can succeed after an earlier attempt was cancelled.
+            _record_approved_payment(db, order, payment.paid_at)
             order.mp_payment_id = payment.payment_id
             order.external_payment_id = payment.payment_id
-            order.payment_status = PaymentStatus.PAID
-            order.paid_at = payment.paid_at or datetime.now(timezone.utc)
-            if order.fulfillment_status == FulfillmentStatus.PENDING_PAYMENT:
-                order.fulfillment_status = FulfillmentStatus.PAID_IN_PRODUCTION
             return None
         if order.mp_payment_id == payment.payment_id:
             return "already_processed"
@@ -592,7 +583,7 @@ def _apply_mercadopago_status(
         if current == PaymentStatus.PAID:
             order.payment_status = PaymentStatus.REFUNDED
             if order.fulfillment_status in REFUND_RESTOCK_FULFILLMENT_STATUSES:
-                _restore_order_stock(db, order)
+                restore_order_stock(db, order)
             return None
         if current == PaymentStatus.REFUNDED:
             return "already_processed"
@@ -600,7 +591,7 @@ def _apply_mercadopago_status(
 
     if payment.status == "cancelled" and current == PaymentStatus.PENDING:
         order.payment_status = PaymentStatus.FAILED
-        _restore_order_stock(db, order)
+        restore_order_stock(db, order)
         return None
 
     # A rejection ends the attempt but leaves the order payable and stock reserved.

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     Enum as SAEnum,
@@ -101,6 +102,9 @@ class Order(Base):
         nullable=False,
         default=FulfillmentStatus.PENDING_PAYMENT,
         server_default=FulfillmentStatus.PENDING_PAYMENT.value,
+    )
+    stock_reserved: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     payment_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
     external_payment_id: Mapped[str | None] = mapped_column(

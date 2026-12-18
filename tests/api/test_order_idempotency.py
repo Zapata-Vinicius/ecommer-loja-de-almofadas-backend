@@ -73,13 +73,13 @@ def test_idempotency_key_replays_same_order_without_double_stock_decrement(
     first = post_order(customer, address, [item(variant, 2)], headers=headers)
     assert first.status_code == 201, first.text
     assert "idempotency-replayed" not in {k.lower() for k in first.headers}
-    assert stock_of(db, variant) == 3
+    assert stock_of(db, variant) == 5
 
     second = post_order(customer, address, [item(variant, 2)], headers=headers)
     assert second.status_code == 200, second.text
     assert second.headers.get("Idempotency-Replayed") == "true"
     assert second.json() == first.json()
-    assert stock_of(db, variant) == 3
+    assert stock_of(db, variant) == 5
     assert order_count(db) == 1
 
 
@@ -96,8 +96,31 @@ def test_idempotency_key_reused_with_different_payload_returns_409(
     different = post_order(customer, address, [item(variant, 2)], headers=headers)
     assert different.status_code == 409
     assert different.json()["detail"]["code"] == "idempotency_key_mismatch"
-    assert stock_of(db, variant) == 9
+    assert stock_of(db, variant) == 10
     assert order_count(db) == 1
+
+
+def test_retry_after_draft_cancellation_replays_original_order(db, customer) -> None:
+    address = make_address(db, customer.id)
+    variant = make_variant(db, stock_qty=10)
+    headers = {"Idempotency-Key": "checkout-with-lost-response"}
+    first = post_order(customer, address, [item(variant, 2)], headers=headers)
+    assert first.status_code == 201
+    order_id = first.json()["id"]
+
+    assert customer.client.delete(f"/api/v1/orders/{order_id}").status_code == 204
+    later = post_order(customer, address, [item(variant, 1)])
+    assert later.status_code == 201
+
+    replay = post_order(customer, address, [item(variant, 2)], headers=headers)
+    assert replay.status_code == 200
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json()["id"] == order_id
+    assert replay.json()["payment_status"] == "FAILED"
+    assert customer.client.post(f"/api/v1/orders/{order_id}/checkout").status_code == 409
+    assert customer.client.get(f"/api/v1/orders/{later.json()['id']}").json()["payment_status"] == "PENDING"
+    assert order_count(db) == 2
+    assert stock_of(db, variant) == 10
 
 
 def test_idempotency_key_is_scoped_per_user(
@@ -114,7 +137,7 @@ def test_idempotency_key_is_scoped_per_user(
     assert resp_a.status_code == 201
     assert resp_b.status_code == 201
     assert resp_a.json()["id"] != resp_b.json()["id"]
-    assert stock_of(db, variant) == 8
+    assert stock_of(db, variant) == 10
 
 
 @pytest.mark.parametrize(
@@ -179,7 +202,7 @@ def test_concurrent_same_idempotency_key_creates_single_order(
     replays = sorted(r[1] for r in results)
     assert len(ids) == 1
     assert replays == [False, True]
-    assert stock_of(db, variant) == 3
+    assert stock_of(db, variant) == 5
     assert order_count(db) == 1
 
 

@@ -8,12 +8,13 @@ frete ou total.
 from collections import defaultdict
 import hashlib
 import json
+import logging
 import re
 from typing import Any
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -38,6 +39,7 @@ from app.services.storage_service import (
 from app.services.upload_service import JPEG_SPEC, PNG_SPEC, WEBP_SPEC
 
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
+logger = logging.getLogger(__name__)
 
 # Extensões exatamente iguais às geradas por upload_custom_print.
 _UPLOAD_EXTENSIONS = sorted(
@@ -175,6 +177,87 @@ def _validate_print_mode(product: Product, custom_file_key: str | None, index: i
         )
 
 
+def restore_order_stock(db: Session, order: Order) -> None:
+    """Devolve estoque efetivamente reservado/baixado por um pedido."""
+    order.stock_reserved = False
+    qty_by_variant: dict[uuid.UUID, int] = defaultdict(int)
+    has_legacy_items = False
+    for item in order.items:
+        if item.reserved_stock_qty is None:
+            has_legacy_items = True
+        elif item.reserved_stock_qty:
+            qty_by_variant[item.variant_id] += item.reserved_stock_qty
+            item.reserved_stock_qty = 0
+
+    if has_legacy_items:
+        logger.warning(
+            "Order has items without a recorded stock reservation",
+            extra={"order_id": str(order.id)},
+        )
+
+    variant_ids = sorted(qty_by_variant.keys())
+    if not variant_ids:
+        return
+
+    variants = db.scalars(
+        select(ProductVariant)
+        .where(ProductVariant.id.in_(variant_ids))
+        .order_by(ProductVariant.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    for variant in variants:
+        if variant.stock_qty is not None:
+            variant.stock_qty += qty_by_variant[variant.id]
+
+
+def reserve_order_stock(db: Session, order: Order) -> None:
+    """Reserve every tracked item atomically while the caller holds the order lock."""
+    if order.stock_reserved:
+        return
+
+    items_by_variant: dict[uuid.UUID, list[OrderItem]] = defaultdict(list)
+    for item in order.items:
+        # Older orders may already hold stock without a recorded reservation.
+        if item.reserved_stock_qty is not None and item.reserved_stock_qty < item.quantity:
+            items_by_variant[item.variant_id].append(item)
+
+    if items_by_variant:
+        variants = db.scalars(
+            select(ProductVariant)
+            .where(ProductVariant.id.in_(items_by_variant))
+            .order_by(ProductVariant.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        for variant in variants:
+            if variant.stock_qty is None:
+                continue
+            items = items_by_variant[variant.id]
+            requested = sum(item.quantity - (item.reserved_stock_qty or 0) for item in items)
+            if variant.stock_qty < requested:
+                raise _insufficient_stock(variant, requested)
+        for variant in variants:
+            if variant.stock_qty is None:
+                continue
+            for item in items_by_variant[variant.id]:
+                variant.stock_qty -= item.quantity - (item.reserved_stock_qty or 0)
+                item.reserved_stock_qty = item.quantity
+
+    order.stock_reserved = True
+
+
+def _insufficient_stock(variant: ProductVariant, requested: int) -> HTTPException:
+    return _error(
+        status.HTTP_409_CONFLICT,
+        "insufficient_stock",
+        "Insufficient stock",
+        variant_id=str(variant.id),
+        requested=requested,
+        available=variant.stock_qty,
+    )
+
+
 def _resolve_existing_idempotency(
     db: Session,
     *,
@@ -291,7 +374,7 @@ def create_order_with_idempotency(
         )
 
     try:
-        # 2) Lock determinístico (ordem por id evita deadlock entre pedidos).
+        # 2) Leitura sob lock determinístico para validar disponibilidade atual.
         rows = db.execute(
             select(ProductVariant, Product)
             .join(Product, Product.id == ProductVariant.product_id)
@@ -303,6 +386,16 @@ def create_order_with_idempotency(
         locked: dict[uuid.UUID, tuple[ProductVariant, Product]] = {
             variant.id: (variant, product) for variant, product in rows
         }
+
+        # A concurrent retry may have waited on the same variants.
+        if validated_key is not None and request_hash is not None:
+            existing_order = _resolve_existing_idempotency(
+                db, user=user, key=validated_key, request_hash=request_hash
+            )
+            if existing_order is not None:
+                order_id = existing_order.id
+                db.rollback()
+                return get_order_for_user(db, user=user, order_id=order_id), True
 
         # 3) Revalidação sob lock + agregação de quantidade.
         requested: dict[uuid.UUID, int] = defaultdict(int)
@@ -322,22 +415,14 @@ def create_order_with_idempotency(
             _validate_print_mode(pair[1], item.custom_file_key, index)
             requested[item.variant_id] += item.quantity
 
-        # 4) Estoque agregado por variante (NULL = sob encomenda).
+        # 4) Valida disponibilidade de estoque sem baixar antes do pagamento (NULL = sob encomenda).
         for variant_id in variant_ids:
             variant, _ = locked[variant_id]
             qty = requested[variant_id]
             if variant.stock_qty is None:
                 continue
             if variant.stock_qty < qty:
-                raise _error(
-                    status.HTTP_409_CONFLICT,
-                    "insufficient_stock",
-                    "Insufficient stock",
-                    variant_id=str(variant_id),
-                    requested=qty,
-                    available=variant.stock_qty,
-                )
-            variant.stock_qty -= qty
+                raise _insufficient_stock(variant, qty)
 
         # 5) Valores calculados no servidor, em centavos.
         shipping_cents = selected_shipping.price_cents
@@ -364,7 +449,7 @@ def create_order_with_idempotency(
                     variant_id=variant.id,
                     position=index,
                     quantity=item.quantity,
-                    reserved_stock_qty=item.quantity if variant.stock_qty is not None else 0,
+                    reserved_stock_qty=0,
                     unit_price_cents=unit_price,
                     product_name_snapshot=product.name,
                     sku_snapshot=variant.sku,
@@ -439,8 +524,11 @@ def create_order(
 def list_orders(
     db: Session, *, user: User, limit: int = 20, offset: int = 0
 ) -> OrderListResponse:
-    owner_filter = Order.user_id == user.id
-    total = db.scalar(select(func.count()).select_from(Order).where(owner_filter)) or 0
+    visible_filter = (
+        Order.user_id == user.id,
+        or_(Order.payment_status != PaymentStatus.PENDING, Order.payment_provider.is_not(None)),
+    )
+    total = db.scalar(select(func.count()).select_from(Order).where(*visible_filter)) or 0
 
     item_count = (
         select(func.count(OrderItem.id))
@@ -450,7 +538,7 @@ def list_orders(
     )
     rows = db.execute(
         select(Order, item_count.label("item_count"))
-        .where(owner_filter)
+        .where(*visible_filter)
         .order_by(Order.created_at.desc(), Order.id.desc())
         .limit(limit)
         .offset(offset)
@@ -472,6 +560,43 @@ def list_orders(
         limit=limit,
         offset=offset,
     )
+
+
+def cancel_draft_order(db: Session, *, user: User, order_id: uuid.UUID) -> None:
+    try:
+        order = db.scalar(
+            select(Order)
+            .where(Order.id == order_id, Order.user_id == user.id)
+            .options(selectinload(Order.items))
+            .with_for_update()
+        )
+        if order is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Order not found",
+            )
+        if (
+            order.payment_provider is not None
+            or order.external_payment_id is not None
+            or order.mp_preference_id is not None
+            or order.payment_status not in (PaymentStatus.PENDING, PaymentStatus.FAILED)
+        ):
+            raise _error(
+                status.HTTP_409_CONFLICT,
+                "order_not_deletable",
+                "Only orders without an issued checkout can be cancelled here",
+                payment_status=order.payment_status.value,
+            )
+        if order.payment_status == PaymentStatus.PENDING:
+            restore_order_stock(db, order)
+            order.payment_status = PaymentStatus.FAILED
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 def get_order_for_user(db: Session, *, user: User, order_id: uuid.UUID) -> Order:

@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.address import Address
 from app.models.idempotency_key import IdempotencyKey
 from app.models.order import Order
 from app.models.product import ProductVariant
@@ -256,6 +257,80 @@ def test_concurrent_preference_responses_use_persisted_winner(db, customer, mp) 
     assert _model(db, order).mp_preference_id == first.result()["preference_id"]
 
 
+def test_pending_checkout_survives_cancel_request_and_new_order(db, customer, mp) -> None:
+    order, variant = _order(db, customer)
+    preference = _preference(customer, order)
+    mp.payment("120", order, "pending")
+    assert _notify(customer.client, "120").json()["payment_status"] == "PENDING"
+    assert customer.client.get("/api/v1/orders").json()["items"][0]["id"] == order["id"]
+
+    cancellation = customer.client.delete(f"/api/v1/orders/{order['id']}")
+    assert cancellation.status_code == 409
+    assert cancellation.json()["detail"]["code"] == "order_not_deletable"
+    address = db.scalar(select(Address).where(Address.user_id == customer.id))
+    assert address is not None
+    assert post_order(customer, address, [item(variant, 1)]).status_code == 201
+    assert _preference(customer, order) == preference
+
+    mp.payment("120", order, "approved")
+    approved = _notify(customer.client, "120")
+    assert approved.json()["payment_status"] == "PAID"
+    assert approved.json()["fulfillment_status"] == "PAID_IN_PRODUCTION"
+    assert stock_of(db, variant) == 8
+    assert _notify(customer.client, "120").json()["reason"] == "already_processed"
+
+
+def test_concurrent_preferences_reserve_the_last_unit_only_once(db, make_customer, mp) -> None:
+    first, second = make_customer(), make_customer()
+    variant = make_variant(db, stock_qty=1)
+    drafts = [
+        post_order(buyer, make_address(db, buyer.id), [item(variant, 1)]).json()
+        for buyer in (first, second)
+    ]
+    mp.preference_barrier = Barrier(2, timeout=5)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = [
+            executor.submit(buyer.client.post, PREFERENCE_ROUTE, json={"order_id": order["id"]})
+            for buyer, order in zip((first, second), drafts)
+        ]
+        results = [attempt.result(timeout=10) for attempt in attempts]
+
+    assert sorted(response.status_code for response in results) == [200, 409]
+    winner = next(index for index, response in enumerate(results) if response.status_code == 200)
+    paid_order = drafts[winner]
+    blocked_order = drafts[1 - winner]
+    rejected = results[1 - winner]
+    assert rejected.json()["detail"]["code"] == "insufficient_stock"
+    assert _model(db, blocked_order).mp_preference_id is None
+    assert stock_of(db, variant) == 0
+
+    mp.payment("121", paid_order, "approved")
+    assert _notify(first.client, "121").json()["fulfillment_status"] == "PAID_IN_PRODUCTION"
+    assert stock_of(db, variant) == 0
+
+
+def test_late_approval_without_stock_is_recorded_and_held(db, customer, mp) -> None:
+    old_order, variant = _order(db, customer, stock_qty=2)
+    _preference(customer, old_order)
+    mp.payment("122", old_order, "cancelled")
+    assert _notify(customer.client, "122").json()["payment_status"] == "FAILED"
+
+    address = db.scalar(select(Address).where(Address.user_id == customer.id))
+    assert address is not None
+    new_order = post_order(customer, address, [item(variant, 2)]).json()
+    _preference(customer, new_order)
+    assert stock_of(db, variant) == 0
+
+    mp.payment("123", old_order, "approved")
+    result = _notify(customer.client, "123")
+    assert result.json()["payment_status"] == "PAID"
+    assert result.json()["fulfillment_status"] == "ERROR"
+    assert _model(db, old_order).mp_payment_id == "123"
+    assert _model(db, old_order).items[0].reserved_stock_qty == 0
+    assert _notify(customer.client, "123").json()["reason"] == "already_processed"
+    assert stock_of(db, variant) == 0
+
+
 def test_rejected_order_remains_payable_and_reuses_preference(db, customer, mp) -> None:
     order, variant = _order(db, customer)
     preference = _preference(customer, order)
@@ -271,6 +346,7 @@ def test_rejected_order_remains_payable_and_reuses_preference(db, customer, mp) 
 
     mp.payment("102", order, "approved")
     assert _notify(customer.client, "102").json()["payment_status"] == "PAID"
+    assert stock_of(db, variant) == 8
     response = customer.client.post(PREFERENCE_ROUTE, json={"order_id": order["id"]})
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "order_not_payable"

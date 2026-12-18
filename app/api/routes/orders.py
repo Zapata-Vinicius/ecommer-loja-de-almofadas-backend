@@ -73,3 +73,13 @@ def get_order(
     current_user: User = Depends(require_customer),
 ) -> Order:
     return order_service.get_order_for_user(db, user=current_user, order_id=order_id)
+
+
+@router.delete("/{order_id}", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_draft_order(
+    order_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_customer),
+) -> Response:
+    order_service.cancel_draft_order(db, user=current_user, order_id=order_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

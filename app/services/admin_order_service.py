@@ -45,6 +45,15 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _check_fulfillment_hold(order: Order) -> None:
+    if order.fulfillment_status == FulfillmentStatus.ERROR:
+        raise _error(
+            status.HTTP_409_CONFLICT,
+            "order_fulfillment_on_hold",
+            "Resolve the fulfillment issue before continuing",
+        )
+
+
 def list_admin_orders(
     db: Session,
     *,
@@ -57,6 +66,10 @@ def list_admin_orders(
     conditions = []
     if payment_status is not None:
         conditions.append(Order.payment_status == payment_status)
+    else:
+        conditions.append(
+            or_(Order.payment_status != PaymentStatus.PENDING, Order.payment_provider.is_not(None))
+        )
     if fulfillment_status is not None:
         conditions.append(Order.fulfillment_status == fulfillment_status)
     if q is not None and q.strip():
@@ -180,6 +193,7 @@ def issue_order_nfe(
                 "Order must be paid before issuing NF-e",
                 payment_status=order.payment_status.value,
             )
+        _check_fulfillment_hold(order)
 
         record = order.shipment_and_invoice
         if (
@@ -260,6 +274,7 @@ def create_order_label(
                 "Order must be paid before creating shipping label",
                 payment_status=order.payment_status.value,
             )
+        _check_fulfillment_hold(order)
 
         record = order.shipment_and_invoice
         if (

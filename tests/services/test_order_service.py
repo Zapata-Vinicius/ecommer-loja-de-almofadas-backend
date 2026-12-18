@@ -17,7 +17,8 @@ from app.models.order import Order
 from app.models.product import PrintMode, Product, ProductType, ProductVariant
 from app.models.user import User, UserRole
 from app.schemas.order import OrderCreate, OrderItemCreate
-from app.services import order_service
+from app.services import order_service, payment_service
+from app.services.payment.mock import MockPaymentProvider
 from app.services.storage.local import LocalStorageAdapter
 
 
@@ -78,7 +79,7 @@ def _seed_variant(db: Session, *, stock_qty: int | None, price_cents: int = 5990
     return product.id, variant.id
 
 
-def test_concurrent_orders_do_not_oversell(db: Session, tmp_path: Path) -> None:
+def test_concurrent_mock_checkouts_do_not_oversell(db: Session, tmp_path: Path) -> None:
     user_a, addr_a = _seed_customer_and_address(db, "a")
     user_b, addr_b = _seed_customer_and_address(db, "b")
     product_id, variant_id = _seed_variant(db, stock_qty=1)
@@ -106,6 +107,13 @@ def test_concurrent_orders_do_not_oversell(db: Session, tmp_path: Path) -> None:
             order = order_service.create_order(
                 session, user=user, payload=payload, storage=storage
             )
+            barrier.wait()
+            payment_service.create_order_checkout(
+                session,
+                user=user,
+                order_id=order.id,
+                payment_provider=MockPaymentProvider("test-secret"),
+            )
             return ("ok", order.id)
         except HTTPException as exc:
             return ("http_error", exc)
@@ -118,22 +126,20 @@ def test_concurrent_orders_do_not_oversell(db: Session, tmp_path: Path) -> None:
         results = [f1.result(), f2.result()]
 
     successes = [r for r in results if r[0] == "ok"]
-    errors = [r[1] for r in results if r[0] == "http_error"]
-
     assert len(successes) == 1
-    assert len(errors) == 1
-    err = errors[0]
-    assert isinstance(err, HTTPException)
-    assert err.status_code == 409
-    assert isinstance(err.detail, dict)
-    assert err.detail["code"] == "insufficient_stock"
+    error, = [result for key, result in results if key == "http_error"]
+    assert isinstance(error, HTTPException)
+    assert error.status_code == 409
+    assert error.detail["code"] == "insufficient_stock"
 
     db.expire_all()
     variant = db.get(ProductVariant, variant_id)
     assert variant is not None
     assert variant.stock_qty == 0
-    total_orders = db.scalar(select(func.count()).select_from(Order))
-    assert total_orders == 1
+    orders = db.scalars(select(Order)).all()
+    assert len(orders) == 2
+    assert sum(order.stock_reserved for order in orders) == 1
+    assert sum(order.external_payment_id is not None for order in orders) == 1
 
 
 def test_concurrent_multi_variant_orders_no_deadlock(db: Session, tmp_path: Path) -> None:
@@ -178,8 +184,8 @@ def test_concurrent_multi_variant_orders_no_deadlock(db: Session, tmp_path: Path
 
     assert len(set(order_ids)) == 2
     db.expire_all()
-    assert db.get(ProductVariant, var_a).stock_qty == 8  # type: ignore[union-attr]
-    assert db.get(ProductVariant, var_b).stock_qty == 8  # type: ignore[union-attr]
+    assert db.get(ProductVariant, var_a).stock_qty == 10  # type: ignore[union-attr]
+    assert db.get(ProductVariant, var_b).stock_qty == 10  # type: ignore[union-attr]
 
 
 def test_stock_check_constraint_blocks_negative(db: Session) -> None:

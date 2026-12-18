@@ -174,13 +174,15 @@ def test_webhook_failed_restores_stock_once_and_keeps_null_stock(
         customer, address, [item(tracked, 3), item(made_to_order, 2)]
     )
     assert order_resp.status_code == 201
-    assert stock_of(db, tracked) == 2
+    # O rascunho não reserva estoque.
+    assert stock_of(db, tracked) == 5
     assert stock_of(db, made_to_order) is None
 
     order_id = order_resp.json()["id"]
     ext_id = customer.client.post(f"/api/v1/orders/{order_id}/checkout").json()[
         "external_payment_id"
     ]
+    assert stock_of(db, tracked) == 2
 
     first = _send_mock_webhook(client, {"external_payment_id": ext_id, "status": "FAILED"})
     assert first.status_code == 200
