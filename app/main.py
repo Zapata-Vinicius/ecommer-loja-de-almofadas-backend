@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.api.routes import (
     addresses,
     admin_collections,
+    admin_finance,
     admin_orders,
     admin_products,
     admin_team,
@@ -40,7 +41,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key"],
-    expose_headers=["Idempotency-Replayed"],
+    expose_headers=["Idempotency-Replayed", "Content-Disposition"],
 )
 
 app.include_router(auth.router, prefix="/api/v1")
@@ -52,6 +53,7 @@ app.include_router(shipping.router, prefix="/api/v1")
 app.include_router(orders.router, prefix="/api/v1")
 app.include_router(payments.router, prefix="/api/v1")
 app.include_router(admin_orders.router, prefix="/api/v1")
+app.include_router(admin_finance.router, prefix="/api/v1")
 app.include_router(admin_products.router, prefix="/api/v1")
 app.include_router(admin_collections.router, prefix="/api/v1")
 app.include_router(admin_team.router, prefix="/api/v1")

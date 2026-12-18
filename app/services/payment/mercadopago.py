@@ -359,6 +359,18 @@ class MercadoPagoPaymentProvider:
         if not isinstance(raw_status, str) or not raw_status.strip():
             raise PaymentError("Mercado Pago payment payload missing status")
 
+        payment_status = raw_status.strip().lower()
+        if payment_status == "approved":
+            try:
+                refunded = Decimal(str(data.get("transaction_amount_refunded", 0)))
+            except InvalidOperation:
+                refunded = Decimal(0)
+            if refunded.is_finite() and refunded > 0:
+                logger.warning(
+                    "Mercado Pago partial refund requires manual review",
+                    extra={"event": "mp_partial_refund", "mp_payment_id": payment_id},
+                )
+
         raw_ext_ref = data.get("external_reference")
         ext_ref = raw_ext_ref if isinstance(raw_ext_ref, str) else None
         currency_id = data.get("currency_id")
@@ -368,7 +380,7 @@ class MercadoPagoPaymentProvider:
 
         return MercadoPagoPaymentDetails(
             payment_id=payment_id,
-            status=raw_status.strip().lower(),
+            status=payment_status,
             status_detail=status_detail,
             external_reference=ext_ref or None,
             amount_cents=_amount_to_cents(data.get("transaction_amount")),

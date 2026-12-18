@@ -425,6 +425,19 @@ def test_cancellation_releases_existing_reservation_once(db, customer, mp) -> No
     assert stock_of(db, variant) == 10
 
 
+def test_partial_refund_warns_and_keeps_payment_approved(db, customer, mp, caplog) -> None:
+    order, _ = _order(db, customer)
+    _preference(customer, order)
+    mp.payment("490", order, "approved", transaction_amount_refunded="1.25")
+    assert _notify(customer.client, "490").json()["payment_status"] == "PAID"
+    assert any(
+        record.levelname == "WARNING"
+        and getattr(record, "event", None) == "mp_partial_refund"
+        and record.mp_payment_id == "490"
+        for record in caplog.records
+    )
+
+
 def test_payment_uses_transaction_amount_with_exact_centavos(db, customer, mp) -> None:
     order, _ = _order(db, customer)
     _preference(customer, order)
