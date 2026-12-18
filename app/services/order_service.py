@@ -341,6 +341,13 @@ def create_order_with_idempotency(
     shipping_provider: ShippingProvider | None = None,
     idempotency_key: str | None = None,
 ) -> tuple[Order, bool]:
+    if user.email_verified_at is None:
+        raise _error(
+            status.HTTP_403_FORBIDDEN,
+            "email_not_verified",
+            "Verify your email address before placing an order",
+        )
+
     provider = shipping_provider or get_shipping_provider()
     validated_key = validate_idempotency_key(idempotency_key)
     request_hash = compute_order_request_hash(payload) if validated_key is not None else None

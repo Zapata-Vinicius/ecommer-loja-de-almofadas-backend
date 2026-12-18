@@ -4,6 +4,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.models.email import EmailDeliveryStatus
 from app.models.order import FulfillmentStatus, Order, PaymentStatus
 from app.models.shipment_invoice import LabelStatus, NfeStatus, ShipmentAndInvoice
 from app.schemas.order import OrderItemResponse
@@ -75,6 +76,24 @@ class AdminOrderListResponse(BaseModel):
     offset: int
 
 
+class AdminEmailDeliveryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    idempotency_key: str
+    template_name: str
+    recipient_email: str
+    subject: str
+    provider: str
+    provider_message_id: str | None
+    status: EmailDeliveryStatus
+    error_message: str | None
+    attempts: int
+    can_retry: bool
+    created_at: datetime
+    sent_at: datetime | None
+
+
 class AdminOrderDetailResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
@@ -100,6 +119,7 @@ class AdminOrderDetailResponse(BaseModel):
     customer: AdminOrderCustomerResponse
     items: list[OrderItemResponse]
     shipment_and_invoice: AdminShipmentInvoiceResponse | None
+    email_deliveries: list[AdminEmailDeliveryResponse] = Field(default_factory=list)
 
     @classmethod
     def from_order(cls, order: Order) -> "AdminOrderDetailResponse":
@@ -129,6 +149,10 @@ class AdminOrderDetailResponse(BaseModel):
             customer=AdminOrderCustomerResponse.model_validate(order.user),
             items=[OrderItemResponse.model_validate(item) for item in order.items],
             shipment_and_invoice=shipment_invoice,
+            email_deliveries=[
+                AdminEmailDeliveryResponse.model_validate(delivery)
+                for delivery in order.email_deliveries
+            ],
         )
 
 

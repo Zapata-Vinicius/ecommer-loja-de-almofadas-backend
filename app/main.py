@@ -41,7 +41,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Idempotency-Key"],
-    expose_headers=["Idempotency-Replayed", "Content-Disposition"],
+    expose_headers=["Idempotency-Replayed", "Content-Disposition", "Retry-After"],
 )
 
 app.include_router(auth.router, prefix="/api/v1")

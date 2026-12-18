@@ -25,8 +25,18 @@ def test_register_creates_customer_with_hashed_password(
     response = client.post("/api/v1/auth/register", json=REGISTER_PAYLOAD)
     assert response.status_code == 201
     data = response.json()
-    assert set(data.keys()) == {"id", "name", "email", "role", "is_primary_admin"}
+    assert set(data.keys()) == {
+        "id",
+        "name",
+        "email",
+        "role",
+        "is_primary_admin",
+        "email_verified",
+        "email_verified_at",
+    }
     assert data["is_primary_admin"] is False
+    assert data["email_verified"] is False
+    assert data["email_verified_at"] is None
     assert data["email"] == "maria@example.com"
     assert data["role"] == "customer"
     assert "access_token" not in data
@@ -83,8 +93,18 @@ def test_login_sets_httponly_cookie_without_jwt_in_json(client: TestClient) -> N
     )
     assert response.status_code == 200
     body = response.json()
-    assert set(body.keys()) == {"id", "name", "email", "role", "is_primary_admin"}
+    assert set(body.keys()) == {
+        "id",
+        "name",
+        "email",
+        "role",
+        "is_primary_admin",
+        "email_verified",
+        "email_verified_at",
+    }
     assert body["is_primary_admin"] is False
+    assert body["email_verified"] is False
+    assert body["email_verified_at"] is None
     assert body["email"] == REGISTER_PAYLOAD["email"]
     assert body["role"] == "customer"
     assert "access_token" not in body

@@ -1,3 +1,4 @@
+from email.utils import getaddresses, parseaddr
 import json
 import re
 from typing import Annotated, Literal
@@ -119,6 +120,12 @@ class Settings(BaseSettings):
     frontend_url: str = ""
     backend_public_url: str = ""
 
+    # E-mail transacional e verificação de conta (Etapa 11)
+    email_provider: Literal["console", "resend"] = "console"
+    resend_api_key: SecretStr | None = None
+    email_from: str | None = None
+    email_verification_expire_hours: int = Field(default=24, gt=0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -133,6 +140,14 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.environment_name not in NON_PRODUCTION_ENVS
+
+    @property
+    def email_frontend_base_url(self) -> str:
+        if self.frontend_url:
+            return self.frontend_url
+        if self.cors_origins:
+            return self.cors_origins[0]
+        return "http://localhost:3000"
 
     @field_validator("database_url", mode="before")
     @classmethod
@@ -154,10 +169,46 @@ class Settings(BaseSettings):
     def _normalize_cookie_domain(cls, value: str | None) -> str | None:
         return (value or "").strip() or None
 
-    @field_validator("mercadopago_env", "shipping_provider", "melhor_envio_env", mode="before")
+    @field_validator(
+        "mercadopago_env",
+        "shipping_provider",
+        "melhor_envio_env",
+        "email_provider",
+        mode="before",
+    )
     @classmethod
     def _normalize_lowercase_enums(cls, value: str) -> str:
         return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("email_from", mode="before")
+    @classmethod
+    def _validate_email_from(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("EMAIL_FROM deve ser uma string ASCII válida.")
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if (
+            not normalized.isascii()
+            or not normalized.isprintable()
+            or "\r" in normalized
+            or "\n" in normalized
+        ):
+            raise ValueError("EMAIL_FROM deve conter apenas caracteres ASCII imprimíveis.")
+        addresses = getaddresses([normalized])
+        if len(addresses) != 1:
+            raise ValueError("EMAIL_FROM deve conter exatamente um endereço de e-mail.")
+        _display_name, addr = parseaddr(normalized)
+        if not addr or not re.fullmatch(
+            r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+",
+            addr,
+        ):
+            raise ValueError(
+                "EMAIL_FROM deve ter formato válido (ex.: 'Loja <no-reply@dominio.com.br>')."
+            )
+        return normalized
 
     @field_validator("melhor_envio_origin_cep", mode="before")
     @classmethod
@@ -241,6 +292,12 @@ class Settings(BaseSettings):
                 errors.append("PAYMENT_WEBHOOK_SECRET deve ser a assinatura secreta do painel do Mercado Pago.")
         if self.mercadopago_env == "production" and not self._has_public_backend_url():
             errors.append("BACKEND_PUBLIC_URL deve ser uma URL HTTPS válida para Mercado Pago em produção.")
+        if self.email_provider == "resend":
+            resend_key = self.resend_api_key
+            if resend_key is None or not resend_key.get_secret_value().strip():
+                errors.append("RESEND_API_KEY é obrigatório quando EMAIL_PROVIDER='resend'.")
+            if not self.email_from:
+                errors.append("EMAIL_FROM é obrigatório quando EMAIL_PROVIDER='resend'.")
         if self.is_production:
             errors.extend(
                 _validate_production_secret(
@@ -262,6 +319,10 @@ class Settings(BaseSettings):
                 errors.append("CORS_ORIGINS exige origens explícitas em staging/produção.")
 
         if self.is_production and self.environment_name != "staging":
+            if self.email_provider != "resend":
+                errors.append("EMAIL_PROVIDER deve ser 'resend' em produção.")
+            if not self._valid_frontend_url():
+                errors.append("FRONTEND_URL deve ser uma URL HTTPS explícita sem credenciais, query ou fragmento.")
             if self.payment_provider == "mock":
                 errors.append("PAYMENT_PROVIDER não pode ser 'mock' em produção.")
             if self.invoice_provider == "mock":
@@ -334,6 +395,18 @@ class Settings(BaseSettings):
             raise ValidationError.from_exception_data(
                 cls.__name__, exc.errors(include_input=False, include_url=False), hide_input=True
             ) from None
+
+    def _valid_frontend_url(self) -> bool:
+        try:
+            url = urlsplit(self.frontend_url)
+            return (
+                url.scheme == "https" and bool(url.hostname) and url.port != 0
+                and url.username is None
+                and self.frontend_url.isprintable()
+                and not any(c.isspace() or c in "?#\\" for c in self.frontend_url)
+            )
+        except ValueError:
+            return False
 
     def _has_public_backend_url(self) -> bool:
         try:

@@ -1,6 +1,10 @@
+from collections import deque
 from datetime import UTC, datetime
+import math
+import threading
+import time
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -14,15 +18,68 @@ from app.core.security import (
     verify_password,
 )
 from app.db.session import get_db
+from app.models.email import EmailDeliveryStatus, EmailVerificationToken
 from app.models.user import User, UserRole
 from app.schemas.auth import (
     ChangePasswordRequest,
     LoginRequest,
     RegisterRequest,
+    ResendVerificationResponse,
     UserPublic,
+    VerifyEmailRequest,
+    VerifyEmailResponse,
 )
+from app.services import email_service
+from app.services.email import EmailProvider, get_email_provider_dep
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+RESEND_WINDOW_SECONDS = 900.0  # 15 minutos
+RESEND_MAX_PER_USER = 3
+RESEND_MAX_PER_IP = 6
+
+VERIFY_MAX_PER_IP = 30
+_rate_lock = threading.Lock()
+_hits: dict[tuple[str, str], deque[float]] = {}
+_next_cleanup = 0.0
+
+
+def clear_verification_rate_limits() -> None:
+    with _rate_lock:
+        _hits.clear()
+
+
+def _check_rate_limit(*limits: tuple[str, str, int]) -> None:
+    global _next_cleanup
+    with _rate_lock:
+        now = time.monotonic()
+        cutoff = now - RESEND_WINDOW_SECONDS
+        if now >= _next_cleanup:
+            for key, bucket in list(_hits.items()):
+                if not bucket or bucket[-1] <= cutoff:
+                    del _hits[key]
+            _next_cleanup = now + 60
+
+        buckets = []
+        waits = []
+        for scope, key, limit in limits:
+            bucket = _hits.setdefault((scope, key), deque())
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                waits.append(bucket[0] - cutoff)
+            buckets.append(bucket)
+        if waits:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "verification_email_rate_limited",
+                    "message": "Too many verification requests. Please try again later.",
+                },
+                headers={"Retry-After": str(max(1, math.ceil(max(waits))))},
+            )
+        for bucket in buckets:
+            bucket.append(now)
 
 
 @router.post(
@@ -33,7 +90,8 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 def register(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
-) -> User:
+    email_provider: EmailProvider = Depends(get_email_provider_dep),
+) -> UserPublic:
     normalized_email = payload.email.strip().lower()
     existing = db.scalar(select(User).where(func.lower(func.btrim(User.email)) == normalized_email))
     if existing is not None:
@@ -52,9 +110,17 @@ def register(
         cpf_cnpj=payload.cpf_cnpj.strip(),
         phone=payload.phone.strip(),
         role=UserRole.CUSTOMER,
+        email_verified_at=None,
     )
     db.add(user)
     try:
+        db.flush()
+        email_job, _token = email_service.create_verification_token_and_enqueue(
+            db,
+            user=user,
+            provider_name=email_provider.provider_name,
+        )
+        public_user = UserPublic.model_validate(user)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -64,8 +130,119 @@ def register(
         if constraint == "uq_users_normalized_document":
             raise HTTPException(status_code=409, detail="CPF or CNPJ already registered") from exc
         raise
-    db.refresh(user)
-    return user
+    # Envio fora da transação do banco; falha de e-mail não falha o cadastro.
+    email_service.dispatch_email_job(email_job, provider=email_provider)
+    return public_user
+
+
+@router.post("/verify-email", response_model=VerifyEmailResponse)
+def verify_email(
+    payload: VerifyEmailRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> VerifyEmailResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    _check_rate_limit(("verify-ip", client_ip, VERIFY_MAX_PER_IP))
+    token_hash = email_service.hash_verification_token(payload.token.strip())
+    # A consulta encontra o dono, mas só trava o usuário. Releia o token após o lock.
+    user = db.scalar(
+        select(User).join(EmailVerificationToken, EmailVerificationToken.user_id == User.id)
+        .where(EmailVerificationToken.token_hash == token_hash)
+        .with_for_update(of=User)
+        .execution_options(populate_existing=True)
+    )
+    token_record = None
+    if user and user.is_active and user.email_verified_at is None:
+        token_record = db.scalar(
+            select(EmailVerificationToken).where(
+                EmailVerificationToken.user_id == user.id,
+                EmailVerificationToken.token_hash == token_hash,
+                EmailVerificationToken.active.is_(True),
+                EmailVerificationToken.used_at.is_(None),
+            ).with_for_update()
+        )
+    now = datetime.now(UTC)
+    if user is None or token_record is None or token_record.expires_at <= now:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "invalid_or_expired_verification_token",
+                "message": "Invalid or expired verification token",
+            },
+        )
+
+    token_record.used_at = now
+    token_record.active = False
+    user.email_verified_at = now
+    verified_at = user.email_verified_at
+
+    # Invalida quaisquer outros tokens pendentes do mesmo usuário.
+    db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.user_id == user.id,
+            EmailVerificationToken.id != token_record.id,
+            EmailVerificationToken.used_at.is_(None),
+        )
+        .values(used_at=now, active=False)
+    )
+    db.commit()
+    return VerifyEmailResponse(verified=True, email_verified_at=verified_at)
+
+
+@router.post("/resend-verification", response_model=ResendVerificationResponse)
+def resend_verification(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    email_provider: EmailProvider = Depends(get_email_provider_dep),
+) -> ResendVerificationResponse:
+    locked_user = db.scalar(
+        select(User).where(
+            User.id == current_user.id,
+            User.is_active.is_(True),
+            User.token_version == current_user.token_version,
+        ).with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_user is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked authentication token")
+    if locked_user.email_verified_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "email_already_verified",
+                "message": "Email address is already verified",
+            },
+        )
+
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    _check_rate_limit(
+        ("resend-user", str(locked_user.id), RESEND_MAX_PER_USER),
+        ("resend-ip", client_ip, RESEND_MAX_PER_IP),
+    )
+
+    email_job, _token = email_service.create_verification_token_and_enqueue(
+        db,
+        user=locked_user,
+        provider_name=email_provider.provider_name,
+    )
+    db.commit()
+
+    result = email_service.dispatch_email_job(email_job, provider=email_provider)
+    if result != EmailDeliveryStatus.SENT:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "email_provider_unavailable",
+                "message": "Verification email could not be sent. Please try again later.",
+            },
+        )
+    return ResendVerificationResponse(
+        sent=True,
+        detail="Verification email queued for delivery",
+    )
 
 
 @router.post("/login", response_model=UserPublic)

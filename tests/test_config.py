@@ -33,6 +33,10 @@ VALID_INVOICE_PROD_CONFIG: dict[str, object] = {
 VALID_PROD_CONFIG: dict[str, object] = {
     **VALID_R2_CONFIG,
     **VALID_PAYMENT_PROD_CONFIG,
+    "email_provider": "resend",
+    "email_from": "loja@example.com",
+    "resend_api_key": "re_test-only-key",
+    "frontend_url": "https://loja.example.com",
     **VALID_INVOICE_PROD_CONFIG,
     "cors_origins": ["https://loja.example.com"],
 }
@@ -41,6 +45,7 @@ VALID_PROD_CONFIG: dict[str, object] = {
 @pytest.fixture(autouse=True)
 def clear_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ENVIRONMENT")
+    monkeypatch.delenv("ENABLE_API_DOCS")
 
 
 def make_settings(**overrides: object) -> Settings:
@@ -116,6 +121,23 @@ def test_samesite_none_requires_secure() -> None:
             cookie_secure=False,
             cookie_samesite="none",
         )
+
+
+@pytest.mark.parametrize("url", [
+    "", "http://store.example", "https://user@store.example",
+    "https://store.example/?token=1", "https://store.example/#fragment",
+    "https://store.example:invalid", "https://store.example\\other",
+])
+def test_production_email_requires_safe_frontend(url):
+    with pytest.raises(ValidationError, match="FRONTEND_URL"):
+        make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, cookie_secure=True,
+                      **{**VALID_PROD_CONFIG, "frontend_url": url})
+
+
+def test_production_email_forbids_console():
+    with pytest.raises(ValidationError, match="EMAIL_PROVIDER"):
+        make_settings(app_env="production", jwt_secret_key=STRONG_SECRET, cookie_secure=True,
+                      **{**VALID_PROD_CONFIG, "email_provider": "console"})
 
 
 def test_valid_production_config_is_accepted() -> None:

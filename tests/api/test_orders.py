@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 import uuid
 
+from datetime import UTC, datetime
 from fastapi.testclient import TestClient
 from PIL import Image
 import pytest
@@ -17,6 +18,7 @@ from app.main import app
 from app.models.address import Address
 from app.models.order import FulfillmentStatus, Order, PaymentStatus
 from app.models.product import PrintMode, Product, ProductType, ProductVariant
+from app.models.user import User
 from app.services.storage.local import LocalStorageAdapter
 from app.services.storage_service import get_storage_adapter_dep
 from scripts.create_admin import create_admin_user
@@ -48,7 +50,7 @@ class Customer:
 
 
 @pytest.fixture
-def make_customer() -> Generator[Callable[[], Customer], None, None]:
+def make_customer(db: Session) -> Generator[Callable[[], Customer], None, None]:
     clients: list[TestClient] = []
 
     def _make() -> Customer:
@@ -68,9 +70,14 @@ def make_customer() -> Generator[Callable[[], Customer], None, None]:
             },
         )
         assert reg.status_code == 201, reg.text
+        user_id = uuid.UUID(reg.json()["id"])
+        user = db.get(User, user_id)
+        assert user is not None
+        user.email_verified_at = datetime.now(UTC)
+        db.commit()
         login = client.post("/api/v1/auth/login", json={"email": email, "password": PASSWORD})
         assert login.status_code == 200, login.text
-        return Customer(client, uuid.UUID(login.json()["id"]), email)
+        return Customer(client, user_id, email)
 
     yield _make
     for c in clients:

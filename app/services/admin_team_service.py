@@ -78,6 +78,7 @@ def create_team_member(db: Session, *, payload: TeamMemberCreate) -> User:
         cpf_cnpj=None,
         phone=None,
         role=UserRole.ADMIN,
+        email_verified_at=datetime.now(UTC),
         is_active=True,
         is_primary_admin=False,
         token_version=1,

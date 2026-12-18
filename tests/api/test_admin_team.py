@@ -84,6 +84,7 @@ def _login_client(email: str, password: str) -> TestClient:
 
 def test_create_admin_script_sets_primary_admin_true(db: Session) -> None:
     admin = _create_primary_admin(db)
+    assert admin.email_verified_at is not None
     assert admin.role == UserRole.ADMIN
     assert admin.is_active is True
     assert admin.is_primary_admin is True
@@ -283,6 +284,7 @@ def test_create_team_member_forces_non_primary_and_rejects_injection(db: Session
     user = db.scalar(select(User).where(User.email == "carla@loja.com"))
     assert user is not None
     assert user.role == UserRole.ADMIN
+    assert user.email_verified_at is not None
     assert user.is_primary_admin is False
     assert user.is_active is True
 

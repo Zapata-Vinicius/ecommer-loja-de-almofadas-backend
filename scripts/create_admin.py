@@ -14,6 +14,7 @@ Uso interativo:
 """
 
 import argparse
+from datetime import UTC, datetime
 from getpass import getpass
 import os
 from pathlib import Path
@@ -66,6 +67,7 @@ def create_admin_user(
         role=UserRole.ADMIN,
         is_active=True,
         is_primary_admin=is_primary_admin,
+        email_verified_at=datetime.now(UTC),
     )
     db.add(admin)
     db.commit()

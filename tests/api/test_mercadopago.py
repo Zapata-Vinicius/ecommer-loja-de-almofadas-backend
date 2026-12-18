@@ -350,6 +350,10 @@ def test_late_approval_without_stock_is_recorded_and_held(db, customer, mp) -> N
     result = _notify(customer.client, "123")
     assert result.json()["payment_status"] == "PAID"
     assert result.json()["fulfillment_status"] == "ERROR"
+    message = _model(db, old_order).email_deliveries[0].payload["message"]
+    for field in ("html", "text"):
+        assert "analisando o pedido" in message[field]
+        assert "entrou em produção" not in message[field]
     assert _model(db, old_order).mp_payment_id == "123"
     assert _model(db, old_order).items[0].reserved_stock_qty == 0
     assert _notify(customer.client, "123").json()["reason"] == "already_processed"

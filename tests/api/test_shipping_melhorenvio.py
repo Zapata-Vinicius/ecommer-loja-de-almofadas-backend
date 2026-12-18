@@ -1,6 +1,7 @@
 """Testes HTTP da Etapa 10: Melhor Envio, validação de medidas e pedidos."""
 
 from typing import Any
+from datetime import UTC, datetime
 import uuid
 
 from fastapi.testclient import TestClient
@@ -53,6 +54,7 @@ def _create_user_and_login(
         phone="11999990000",
         password_hash=hash_password("SenhaForte123!"),
         role=role,
+        email_verified_at=datetime.now(UTC),
     )
     db.add(user)
     db.commit()

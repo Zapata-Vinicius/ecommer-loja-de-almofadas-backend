@@ -23,6 +23,7 @@ from app.db.base import Base
 from app.models.product import PrintMode
 
 if TYPE_CHECKING:
+    from app.models.email import EmailDelivery
     from app.models.product import Product, ProductVariant
     from app.models.shipment_invoice import ShipmentAndInvoice
     from app.models.user import User
@@ -135,6 +136,10 @@ class Order(Base):
     )
     shipment_and_invoice: Mapped["ShipmentAndInvoice | None"] = relationship(
         back_populates="order", uselist=False, cascade="all, delete-orphan"
+    )
+    email_deliveries: Mapped[list["EmailDelivery"]] = relationship(
+        back_populates="order",
+        order_by="(EmailDelivery.created_at.desc(), EmailDelivery.id.desc())",
     )
 
 

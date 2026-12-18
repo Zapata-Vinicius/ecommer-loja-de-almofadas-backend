@@ -1,6 +1,7 @@
 """Testes de concorrência e integridade de banco do order_service (Etapa 3A)."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 import threading
 import uuid
@@ -30,6 +31,7 @@ def _seed_customer_and_address(db: Session, suffix: str) -> tuple[uuid.UUID, uui
         cpf_cnpj=f"{uuid.uuid4().int % 10**11:011d}",
         phone="11999990000",
         role=UserRole.CUSTOMER,
+        email_verified_at=datetime.now(UTC),
     )
     db.add(user)
     db.flush()

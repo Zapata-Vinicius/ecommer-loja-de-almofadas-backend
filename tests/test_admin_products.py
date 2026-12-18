@@ -83,8 +83,17 @@ def _login_as_admin(client: TestClient, db: Session) -> User:
 
 
 def _login_as_customer(client: TestClient) -> dict:
+    from datetime import UTC, datetime
+    from app.db.session import SessionLocal
+    import uuid as _uuid
+
     reg = client.post("/api/v1/auth/register", json=CUSTOMER_PAYLOAD)
     assert reg.status_code == 201
+    with SessionLocal() as session:
+        user = session.get(User, _uuid.UUID(reg.json()["id"]))
+        assert user is not None
+        user.email_verified_at = datetime.now(UTC)
+        session.commit()
     resp = client.post(
         "/api/v1/auth/login",
         json={

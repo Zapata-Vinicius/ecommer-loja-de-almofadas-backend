@@ -22,6 +22,8 @@ from app.schemas.payment import (
     MercadoPagoWebhookResponse,
     WebhookAckResponse,
 )
+from app.services import email_service
+from app.services.email import EmailProvider
 from app.services.order_service import reserve_order_stock, restore_order_stock
 from app.services.payment import (
     MercadoPagoPaymentProvider,
@@ -122,7 +124,9 @@ def process_payment_event(
     *,
     provider_name: str,
     event: PaymentEvent,
+    email_provider: EmailProvider | None = None,
 ) -> WebhookAckResponse:
+    email_job: email_service.PendingEmailJob | None = None
     try:
         order = db.scalar(
             select(Order)
@@ -130,7 +134,7 @@ def process_payment_event(
                 Order.payment_provider == provider_name,
                 Order.external_payment_id == event.external_payment_id,
             )
-            .options(selectinload(Order.items))
+            .options(selectinload(Order.items), selectinload(Order.user))
             .with_for_update()
         )
         if order is None:
@@ -153,9 +157,13 @@ def process_payment_event(
 
         current = order.payment_status
         target = event.status
+        email_provider_name = email_provider.provider_name if email_provider is not None else None
 
         if current == PaymentStatus.PENDING and target == PaymentStatus.PAID:
             _record_approved_payment(db, order, event.paid_at)
+            email_job = email_service.enqueue_order_paid_email(
+                db, order=order, provider_name=email_provider_name
+            )
         elif current == PaymentStatus.PENDING and target == PaymentStatus.FAILED:
             order.payment_status = PaymentStatus.FAILED
             restore_order_stock(db, order)
@@ -163,6 +171,9 @@ def process_payment_event(
             order.payment_status = PaymentStatus.REFUNDED
             if order.fulfillment_status in REFUND_RESTOCK_FULFILLMENT_STATUSES:
                 restore_order_stock(db, order)
+            email_job = email_service.enqueue_order_refunded_email(
+                db, order=order, provider_name=email_provider_name
+            )
         else:
             # Transição regressiva ou inválida (ex.: PAID->FAILED, FAILED->PAID):
             # ignora com 200 OK para evitar retries infinitos sem duplicar efeitos.
@@ -175,20 +186,23 @@ def process_payment_event(
                 fulfillment_status=order.fulfillment_status,
             )
 
-        db.commit()
-        return WebhookAckResponse(
+        ack = WebhookAckResponse(
             status="processed",
             reason=None,
             order_id=order.id,
             payment_status=order.payment_status,
             fulfillment_status=order.fulfillment_status,
         )
+        db.commit()
     except HTTPException:
         db.rollback()
         raise
     except Exception:
         db.rollback()
         raise
+
+    email_service.dispatch_email_job(email_job, provider=email_provider)
+    return ack
 
 
 def handle_payment_webhook(
@@ -197,6 +211,7 @@ def handle_payment_webhook(
     provider_name: str,
     raw_body: bytes,
     headers: Mapping[str, str],
+    email_provider: EmailProvider | None = None,
 ) -> WebhookAckResponse:
     normalized_provider = provider_name.strip().lower()
     try:
@@ -223,7 +238,12 @@ def handle_payment_webhook(
             str(exc),
         ) from exc
 
-    return process_payment_event(db, provider_name=normalized_provider, event=event)
+    return process_payment_event(
+        db,
+        provider_name=normalized_provider,
+        event=event,
+        email_provider=email_provider,
+    )
 
 
 def approve_mock_payment(
@@ -419,6 +439,7 @@ def handle_mercadopago_webhook(
     headers: Mapping[str, str],
     query_params: Mapping[str, str],
     mp_provider: MercadoPagoPaymentProvider | None = None,
+    email_provider: EmailProvider | None = None,
 ) -> MercadoPagoWebhookResponse:
     provider = mp_provider or get_mercadopago_provider()
     payment_id = query_params.get("data.id")
@@ -475,11 +496,12 @@ def handle_mercadopago_webhook(
         f"mercadopago:{payment_id}:{mp_status}:{payment.amount_cents}".encode("utf-8")
     ).hexdigest()
     event_user_id = None
+    email_job: email_service.PendingEmailJob | None = None
     try:
         order = db.scalar(
             select(Order)
             .where(Order.id == order_id)
-            .options(selectinload(Order.items))
+            .options(selectinload(Order.items), selectinload(Order.user))
             .with_for_update()
         )
         if order is None:
@@ -516,11 +538,28 @@ def handle_mercadopago_webhook(
             db.rollback()
             return ack
 
+        previous_status = order.payment_status
         reason = _apply_mercadopago_status(db, order, payment)
+        email_provider_name = email_provider.provider_name if email_provider is not None else None
+        if reason is None:
+            if (
+                previous_status != PaymentStatus.PAID
+                and order.payment_status == PaymentStatus.PAID
+            ):
+                email_job = email_service.enqueue_order_paid_email(
+                    db, order=order, provider_name=email_provider_name
+                )
+            elif (
+                previous_status != PaymentStatus.REFUNDED
+                and order.payment_status == PaymentStatus.REFUNDED
+            ):
+                email_job = email_service.enqueue_order_refunded_email(
+                    db, order=order, provider_name=email_provider_name,
+                    refunded_at=payment.updated_at,
+                )
         db.add(IdempotencyKey(user_id=event_user_id, key=key, request_hash=request_hash, order_id=order_id))
         ack = _mp_ack(order, reason=reason)
         db.commit()
-        return ack
     except IntegrityError as exc:
         db.rollback()
         constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
@@ -540,6 +579,10 @@ def handle_mercadopago_webhook(
     except Exception:
         db.rollback()
         raise
+
+    # Envio HTTP sempre fora da transação do PostgreSQL; falha nunca derruba o webhook.
+    email_service.dispatch_email_job(email_job, provider=email_provider)
+    return ack
 
 
 def _apply_mercadopago_status(

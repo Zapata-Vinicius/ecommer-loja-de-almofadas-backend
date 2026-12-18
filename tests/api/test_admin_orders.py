@@ -1,6 +1,7 @@
 """Testes HTTP da Etapa 5A: Painel Admin (Pedidos, NF-e, Etiqueta e Downloads)."""
 
 from collections.abc import Callable, Generator
+from datetime import UTC, datetime
 import io
 import itertools
 from pathlib import Path
@@ -18,6 +19,7 @@ from app.models.address import Address
 from app.models.order import FulfillmentStatus, Order, PaymentStatus
 from app.models.product import PrintMode, Product, ProductType, ProductVariant
 from app.models.shipment_invoice import LabelStatus, NfeStatus, ShipmentAndInvoice
+from app.models.user import User
 from app.services.invoice import (
     InvoiceError,
     get_invoice_provider,
@@ -60,7 +62,7 @@ class Customer:
 
 
 @pytest.fixture
-def make_customer() -> Generator[Callable[[str | None], Customer], None, None]:
+def make_customer(db: Session) -> Generator[Callable[[str | None], Customer], None, None]:
     clients: list[TestClient] = []
 
     def _make(email: str | None = None) -> Customer:
@@ -80,12 +82,17 @@ def make_customer() -> Generator[Callable[[str | None], Customer], None, None]:
             },
         )
         assert reg.status_code == 201, reg.text
+        user_id = uuid.UUID(reg.json()["id"])
+        user = db.get(User, user_id)
+        assert user is not None
+        user.email_verified_at = datetime.now(UTC)
+        db.commit()
         login = client.post(
             "/api/v1/auth/login",
             json={"email": resolved_email, "password": PASSWORD},
         )
         assert login.status_code == 200, login.text
-        return Customer(client, uuid.UUID(login.json()["id"]), resolved_email)
+        return Customer(client, user_id, resolved_email)
 
     yield _make
     for c in clients:
@@ -636,6 +643,11 @@ def test_fulfillment_state_machine_and_tracking_requirement(
     )
     assert shipped.status_code == 200
     assert shipped.json()["fulfillment_status"] == "SHIPPED"
+
+    notifications = shipped.json()["email_deliveries"]
+    assert [row["template_name"] for row in notifications] == ["order_shipped", "order_paid"]
+    assert notifications[0]["status"] == "SENT"
+    assert notifications[0]["idempotency_key"].endswith(shipped.json()["shipment_and_invoice"]["tracking_code"])
 
     # Regressão (SHIPPED -> READY_TO_SHIP) deve falhar
     regress = admin_client.patch(

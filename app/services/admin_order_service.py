@@ -1,21 +1,26 @@
 """Regras de negócio do Painel Admin: pedidos, NF-e, etiquetas e downloads (Etapa 5A)."""
 
+from datetime import UTC, datetime
 from typing import Any
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
+from app.models.email import RETRY_AFTER, EmailDelivery, EmailDeliveryStatus
 from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
 from app.models.shipment_invoice import LabelStatus, NfeStatus, ShipmentAndInvoice
 from app.models.user import User
 from app.schemas.admin_order import (
+    AdminEmailDeliveryResponse,
     AdminOrderDetailResponse,
     AdminOrderListResponse,
     AdminOrderSummaryResponse,
     AdminShipmentInvoiceResponse,
 )
+from app.services import email_service
+from app.services.email import EmailProvider
 from app.services.invoice import InvoiceError, InvoiceProvider
 from app.services.shipping import ShippingError, ShippingProvider
 from app.services.storage_service import (
@@ -152,6 +157,7 @@ def get_admin_order_detail(
             selectinload(Order.user),
             selectinload(Order.items),
             selectinload(Order.shipment_and_invoice),
+            selectinload(Order.email_deliveries),
         )
     )
     if order is None:
@@ -330,7 +336,9 @@ def update_order_fulfillment(
     admin_id: uuid.UUID,
     tracking_code: str | None = None,
     tracking_carrier: str | None = None,
+    email_provider: EmailProvider | None = None,
 ) -> AdminOrderDetailResponse:
+    email_job: email_service.PendingEmailJob | None = None
     try:
         order = db.scalar(
             select(Order)
@@ -339,6 +347,7 @@ def update_order_fulfillment(
                 selectinload(Order.user),
                 selectinload(Order.items),
                 selectinload(Order.shipment_and_invoice),
+                selectinload(Order.email_deliveries),
             )
             .with_for_update()
         )
@@ -385,17 +394,101 @@ def update_order_fulfillment(
                     "tracking_code_required",
                     "Tracking code is required before marking order as SHIPPED",
                 )
+            email_provider_name = (
+                email_provider.provider_name if email_provider is not None else None
+            )
+            email_job = email_service.enqueue_order_shipped_email(
+                db,
+                order=order,
+                tracking_code=record.tracking_code,
+                tracking_carrier=record.tracking_carrier,
+                provider_name=email_provider_name,
+            )
 
         order.fulfillment_status = target_status
         db.commit()
-        db.refresh(order)
-        return AdminOrderDetailResponse.from_order(order)
     except HTTPException:
         db.rollback()
         raise
     except Exception:
         db.rollback()
         raise
+
+    # Envio HTTP sempre fora da transação do PostgreSQL; falha nunca derruba a expedição.
+    if email_job is not None:
+        email_service.dispatch_email_job(email_job, provider=email_provider)
+
+    db.expire_all()
+    return get_admin_order_detail(db, order_id=order_id)
+
+
+def retry_order_email_delivery(
+    db: Session,
+    *,
+    order_id: uuid.UUID,
+    delivery_id: uuid.UUID,
+    email_provider: EmailProvider | None = None,
+) -> AdminEmailDeliveryResponse:
+    now = datetime.now(UTC)
+    failed = EmailDelivery.status == EmailDeliveryStatus.FAILED
+    stale = (
+        (EmailDelivery.status == EmailDeliveryStatus.PENDING)
+        & (EmailDelivery.last_attempt_at <= now - RETRY_AFTER)
+    )
+    try:
+        delivery = db.scalar(
+            update(EmailDelivery)
+            .where(
+                EmailDelivery.id == delivery_id, EmailDelivery.order_id == order_id,
+                failed | stale,
+            )
+            .values(
+                status=EmailDeliveryStatus.PENDING, error_message=None,
+                provider=email_provider.provider_name if email_provider else EmailDelivery.provider,
+                attempts=EmailDelivery.attempts + 1, last_attempt_at=now,
+                provider_idempotency_key=case(
+                    (failed & EmailDelivery.last_error_uncertain.is_(False), str(uuid.uuid4())),
+                    else_=EmailDelivery.provider_idempotency_key,
+                ),
+            )
+            .returning(EmailDelivery)
+            .execution_options(populate_existing=True)
+        )
+        if delivery is None:
+            current = db.scalar(select(EmailDelivery.status).where(
+                EmailDelivery.id == delivery_id, EmailDelivery.order_id == order_id,
+            ))
+            if current is None:
+                raise _error(status.HTTP_404_NOT_FOUND, "email_delivery_not_found",
+                             "Email delivery not found for this order")
+            raise _error(
+                status.HTTP_409_CONFLICT, "email_delivery_not_failed",
+                "Only failed or stale pending deliveries can be retried",
+                current_status=current.value,
+            )
+
+        job = email_service.PendingEmailJob(
+            delivery_id=delivery.id, attempt=delivery.attempts,
+            template=delivery.template_name, recipient=delivery.recipient_email,
+            key=delivery.provider_idempotency_key, payload=delivery.payload,
+            event_at=delivery.event_occurred_at,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    email_service.dispatch_email_job(job, provider=email_provider)
+
+    db.expire_all()
+    refreshed = db.get(EmailDelivery, delivery_id)
+    if refreshed is None:
+        raise _error(
+            status.HTTP_404_NOT_FOUND,
+            "email_delivery_not_found",
+            "Email delivery not found",
+        )
+    return AdminEmailDeliveryResponse.model_validate(refreshed)
 
 
 def _read_storage_file(

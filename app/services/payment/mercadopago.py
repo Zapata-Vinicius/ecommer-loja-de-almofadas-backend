@@ -60,6 +60,7 @@ class MercadoPagoPaymentDetails:
     amount_cents: int
     currency_id: str | None
     paid_at: datetime | None
+    updated_at: datetime | None = None
 
 
 def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
@@ -391,6 +392,7 @@ class MercadoPagoPaymentProvider:
             amount_cents=_amount_to_cents(data.get("transaction_amount")),
             currency_id=currency_id if isinstance(currency_id, str) else None,
             paid_at=_parse_iso_datetime(data.get("date_approved")),
+            updated_at=_parse_iso_datetime(data.get("date_last_updated")),
         )
 
     def verify_webhook_signature(

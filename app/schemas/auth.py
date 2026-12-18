@@ -1,6 +1,6 @@
-import uuid
-
+from datetime import datetime
 import re
+import uuid
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
@@ -46,6 +46,22 @@ class ChangePasswordRequest(BaseModel):
         return value
 
 
+class VerifyEmailRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=1, max_length=256)
+
+
+class VerifyEmailResponse(BaseModel):
+    verified: bool
+    email_verified_at: datetime
+
+
+class ResendVerificationResponse(BaseModel):
+    sent: bool
+    detail: str
+
+
 class UserPublic(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -54,3 +70,5 @@ class UserPublic(BaseModel):
     email: EmailStr
     role: UserRole
     is_primary_admin: bool
+    email_verified: bool
+    email_verified_at: datetime | None = None

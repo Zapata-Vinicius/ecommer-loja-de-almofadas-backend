@@ -8,12 +8,14 @@ from app.db.session import get_db
 from app.models.order import FulfillmentStatus, PaymentStatus
 from app.models.user import User
 from app.schemas.admin_order import (
+    AdminEmailDeliveryResponse,
     AdminOrderDetailResponse,
     AdminOrderListResponse,
     AdminShipmentInvoiceResponse,
     FulfillmentUpdateRequest,
 )
 from app.services import admin_order_service
+from app.services.email import EmailProvider, get_email_provider_dep
 from app.services.invoice import InvoiceProvider, get_invoice_provider_dep
 from app.services.shipping import ShippingProvider, get_shipping_provider_dep
 from app.services.storage_service import StorageAdapter, get_storage_adapter_dep
@@ -88,6 +90,7 @@ def update_order_fulfillment(
     payload: FulfillmentUpdateRequest,
     db: Session = Depends(get_db),
     _admin: User = Depends(require_admin),
+    email_provider: EmailProvider = Depends(get_email_provider_dep),
 ) -> AdminOrderDetailResponse:
     return admin_order_service.update_order_fulfillment(
         db,
@@ -96,6 +99,26 @@ def update_order_fulfillment(
         admin_id=_admin.id,
         tracking_code=payload.tracking_code,
         tracking_carrier=payload.tracking_carrier,
+        email_provider=email_provider,
+    )
+
+
+@router.post(
+    "/{order_id}/emails/{delivery_id}/retry",
+    response_model=AdminEmailDeliveryResponse,
+)
+def retry_order_email(
+    order_id: uuid.UUID,
+    delivery_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_admin),
+    email_provider: EmailProvider = Depends(get_email_provider_dep),
+) -> AdminEmailDeliveryResponse:
+    return admin_order_service.retry_order_email_delivery(
+        db,
+        order_id=order_id,
+        delivery_id=delivery_id,
+        email_provider=email_provider,
     )
 
 
