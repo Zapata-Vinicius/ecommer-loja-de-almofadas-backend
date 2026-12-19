@@ -695,7 +695,7 @@ def test_alembic_stage11_downgrade_upgrade_and_backfill() -> None:
     alembic_command.upgrade(alembic_cfg, "head")
     # Volta para a revisão anterior (e58fa924bd31)
     require_test_database(engine.url, settings.database_url)
-    alembic_command.downgrade(alembic_cfg, "-1")
+    alembic_command.downgrade(alembic_cfg, "e58fa924bd31")
 
     insp_down = inspect(engine)
     assert "email_verification_tokens" not in insp_down.get_table_names()

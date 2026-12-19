@@ -1,6 +1,11 @@
 from app.models.address import Address
 from app.models.collection import Collection, CollectionMedia, CollectionProduct
-from app.models.email import EmailDelivery, EmailDeliveryStatus, EmailVerificationToken
+from app.models.email import (
+    EmailDelivery,
+    EmailDeliveryStatus,
+    EmailVerificationToken,
+    PasswordResetToken,
+)
 from app.models.idempotency_key import IdempotencyKey
 from app.models.order import FulfillmentStatus, Order, OrderItem, PaymentStatus
 from app.models.product import (
@@ -21,6 +26,7 @@ __all__ = [
     "EmailDelivery",
     "EmailDeliveryStatus",
     "EmailVerificationToken",
+    "PasswordResetToken",
     "FulfillmentStatus",
     "IdempotencyKey",
     "LabelStatus",

@@ -23,6 +23,7 @@ os.environ.update(
     R2_PRIVATE_BUCKET_NAME="", R2_PUBLIC_BUCKET_NAME="",
     MELHOR_ENVIO_ORIGIN_CEP="", MELHOR_ENVIO_USER_AGENT="", MELHOR_ENVIO_ALLOWED_SERVICES="",
     RESEND_API_KEY="", EMAIL_FROM="", EMAIL_VERIFICATION_EXPIRE_HOURS="24",
+    PASSWORD_RESET_EXPIRE_MINUTES="60",
 )
 
 from fastapi.testclient import TestClient
@@ -45,7 +46,7 @@ def clean_database() -> Generator[None, None, None]:
         conn.execute(
             text(
                 "TRUNCATE TABLE "
-                "email_deliveries, email_verification_tokens, "
+                "email_deliveries, password_reset_tokens, email_verification_tokens, "
                 "collection_media, collection_products, collections, "
                 "idempotency_keys, shipments_and_invoices, order_items, orders, "
                 "product_images, product_variants, products, addresses, users "

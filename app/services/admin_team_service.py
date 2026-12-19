@@ -16,6 +16,7 @@ from app.schemas.admin_team import (
     TeamMemberResetPasswordRequest,
     TeamMemberUpdate,
 )
+from app.services.password_reset import revoke_password_reset_tokens
 
 USER_EMAIL_UNIQUE_CONSTRAINTS = frozenset(
     {"ix_users_email", "uq_users_normalized_email"}
@@ -130,7 +131,10 @@ def update_team_member(
             values["is_active"] = True
 
     if values:
-        values["updated_at"] = datetime.now(UTC)
+        now = datetime.now(UTC)
+        values["updated_at"] = now
+        if values.get("is_active") is False:
+            revoke_password_reset_tokens(db, user_id=target.id, now=now)
         db.execute(
             update(User)
             .where(User.id == target.id)
@@ -158,15 +162,18 @@ def reset_team_member_password(
             "Use /auth/change-password to change the primary admin password",
         )
 
+    now = datetime.now(UTC)
     db.execute(
         update(User)
         .where(User.id == target.id)
         .values(
             password_hash=hash_password(payload.new_password),
             token_version=User.token_version + 1,
-            updated_at=datetime.now(UTC),
+            password_changed_at=now,
+            updated_at=now,
         )
     )
+    revoke_password_reset_tokens(db, user_id=target.id, now=now)
     db.commit()
     db.refresh(target)
     return target

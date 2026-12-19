@@ -125,6 +125,8 @@ class Settings(BaseSettings):
     resend_api_key: SecretStr | None = None
     email_from: str | None = None
     email_verification_expire_hours: int = Field(default=24, gt=0)
+    # Recuperação de senha (Etapa 12)
+    password_reset_expire_minutes: int = Field(default=60, ge=5, le=1440)
 
     model_config = SettingsConfigDict(
         env_file=".env",

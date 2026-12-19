@@ -24,7 +24,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models.email import EmailDelivery, EmailDeliveryStatus, EmailVerificationToken
+from app.models.email import (
+    EmailDelivery,
+    EmailDeliveryStatus,
+    EmailVerificationToken,
+    PasswordResetToken,
+)
 from app.models.order import FulfillmentStatus, Order
 from app.models.user import User
 from app.services.email import (
@@ -41,6 +46,7 @@ from app.services.email.templates import (
     render_order_paid_email,
     render_order_refunded_email,
     render_order_shipped_email,
+    render_password_reset_email,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +62,7 @@ class PendingEmailJob:
     payload: dict
     event_at: datetime
     verification_url: str | None = None
+    reset_url: str | None = None
 
 
 def hash_verification_token(raw_token: str) -> str:
@@ -65,6 +72,11 @@ def hash_verification_token(raw_token: str) -> str:
 def build_verification_url(raw_token: str) -> str:
     base = settings.email_frontend_base_url.rstrip("/")
     return f"{base}/verify-email?token={quote(raw_token, safe='')}"
+
+
+def build_password_reset_url(raw_token: str) -> str:
+    base = settings.email_frontend_base_url.rstrip("/")
+    return f"{base}/reset-password#token={quote(raw_token, safe='')}"
 
 
 def build_order_url(order_id: uuid.UUID) -> str:
@@ -104,6 +116,7 @@ def _enqueue(
     db: Session, *, user: User, template: str, key: str, payload: dict,
     provider_name: str | None, order_id: uuid.UUID | None = None,
     event_at: datetime | None = None, verification_url: str | None = None,
+    reset_url: str | None = None,
 ) -> PendingEmailJob | None:
     now = datetime.now(UTC)
     event_at = event_at or now
@@ -122,7 +135,10 @@ def _enqueue(
     )
     if delivery_id is None:
         return None
-    return PendingEmailJob(delivery_id, 1, template, user.email, key, payload, event_at, verification_url)
+    return PendingEmailJob(
+        delivery_id, 1, template, user.email, key, payload, event_at,
+        verification_url=verification_url, reset_url=reset_url,
+    )
 
 
 def create_verification_token_and_enqueue(
@@ -143,6 +159,33 @@ def create_verification_token_and_enqueue(
         db, user=user, template="account_verification", key=f"email_verification:{token.id}",
         payload={"token_id": str(token.id), "user_name": user.name, "expire_hours": hours},
         provider_name=provider_name, verification_url=build_verification_url(raw_token),
+    )
+    return job, token
+
+
+def create_password_reset_token_and_enqueue(
+    db: Session, *, user: User, provider_name: str | None = None,
+) -> tuple[PendingEmailJob | None, PasswordResetToken]:
+    raw_token = secrets.token_urlsafe(32)
+    minutes = settings.password_reset_expire_minutes
+    issued_at = datetime.now(UTC)
+    token = PasswordResetToken(
+        created_at=issued_at,
+        user_id=user.id,
+        token_hash=hash_verification_token(raw_token),
+        expires_at=issued_at + timedelta(minutes=minutes),
+    )
+    db.add(token)
+    db.flush()
+    # A URL completa existe apenas na memória até a chamada ao provedor.
+    job = _enqueue(
+        db,
+        user=user,
+        template="password_reset",
+        key=f"password_reset:{token.id}",
+        payload={"token_id": str(token.id), "user_name": user.name, "expire_minutes": minutes},
+        provider_name=provider_name,
+        reset_url=build_password_reset_url(raw_token),
     )
     return job, token
 
@@ -199,6 +242,14 @@ def _render(job: PendingEmailJob) -> EmailMessage:
         rendered = render_account_verification_email(
             user_name=payload["user_name"], verification_url=job.verification_url,
             expire_hours=payload["expire_hours"],
+        )
+    elif job.template == "password_reset":
+        if not job.reset_url:
+            raise ValueError("Missing password reset URL")
+        rendered = render_password_reset_email(
+            user_name=payload["user_name"],
+            reset_url=job.reset_url,
+            expire_minutes=payload["expire_minutes"],
         )
     else:
         data = payload["order"].copy()
@@ -273,7 +324,7 @@ def dispatch_email_job(
         message = _render(job)
         if "message" not in job.payload:
             values: dict[str, object] = {"subject": message.subject[:255]}
-            if job.template != "account_verification":
+            if job.template not in {"account_verification", "password_reset"}:
                 # Congela o conteúdo antes do primeiro HTTP, inclusive se o processo cair.
                 frozen = asdict(message)
                 del frozen["idempotency_key"]

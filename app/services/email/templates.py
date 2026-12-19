@@ -149,6 +149,46 @@ def render_account_verification_email(
     )
 
 
+def render_password_reset_email(
+    *,
+    user_name: str,
+    reset_url: str,
+    expire_minutes: int,
+) -> RenderedEmail:
+    subject = "Redefinição de senha da sua conta"
+    safe_name = _esc(user_name)
+    safe_url = _esc(reset_url)
+    minutes = int(expire_minutes)
+    body_html = (
+        f'<h1 style="margin:0 0 16px 0;font-size:22px;color:#2b2520;">Olá, {safe_name}!</h1>'
+        '<p style="margin:0 0 16px 0;line-height:1.6;">'
+        "Recebemos uma solicitação para redefinir a senha da sua conta na nossa loja de almofadas. "
+        "Para cadastrar uma nova senha, clique no botão abaixo:"
+        "</p>"
+        '<p style="margin:24px 0;">'
+        f'<a href="{safe_url}" style="display:inline-block;padding:12px 24px;background-color:#8c6b53;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:bold;">Redefinir senha</a>'
+        "</p>"
+        f'<p style="margin:0 0 12px 0;font-size:14px;color:#5a5048;">Este link é válido por {minutes} minutos e pode ser usado apenas uma vez.</p>'
+        '<p style="margin:0 0 12px 0;font-size:14px;color:#5a5048;">Se você não solicitou a redefinição de senha, pode ignorar este e-mail com segurança — sua senha permanecerá inalterada.</p>'
+        f'<p style="margin:0;font-size:12px;color:#7c7067;word-break:break-all;">Se o botão não funcionar, copie e cole este link no navegador:<br>{safe_url}</p>'
+    )
+    text = (
+        f"Olá, {user_name}!\n\n"
+        "Recebemos uma solicitação para redefinir a senha da sua conta na nossa loja de almofadas.\n"
+        "Para cadastrar uma nova senha, acesse o link abaixo:\n\n"
+        f"{reset_url}\n\n"
+        f"Este link é válido por {minutes} minutos e pode ser usado apenas uma vez.\n"
+        "Se você não solicitou a redefinição de senha, pode ignorar este e-mail com segurança — sua senha permanecerá inalterada.\n"
+    )
+    return RenderedEmail(
+        template_name="password_reset",
+        subject=subject,
+        html=_wrap_html(subject, body_html),
+        text=text,
+        action_url=reset_url,
+    )
+
+
 def render_order_paid_email(
     *,
     order: OrderEmailSnapshot,

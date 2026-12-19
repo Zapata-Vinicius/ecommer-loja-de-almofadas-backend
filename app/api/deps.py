@@ -1,3 +1,4 @@
+from datetime import UTC
 import uuid
 
 from fastapi import Depends, HTTPException, Request, status
@@ -25,12 +26,19 @@ def get_current_user(
         payload = decode_access_token(token)
         sub = payload.get("sub")
         tv = payload.get("tv")
-        if not sub or type(tv) is not int:
+        iat = payload.get("iat")
+        if (
+            not sub
+            or type(tv) is not int
+            or isinstance(iat, bool)
+            or not isinstance(iat, (int, float))
+        ):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication token",
             )
         user_id = uuid.UUID(sub)
+        iat_seconds = int(iat)
     except (jwt.InvalidTokenError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -43,6 +51,15 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or revoked authentication token",
         )
+    if user.password_changed_at is not None:
+        changed_at = user.password_changed_at
+        if changed_at.tzinfo is None:
+            changed_at = changed_at.replace(tzinfo=UTC)
+        if iat_seconds < int(changed_at.timestamp()):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or revoked authentication token",
+            )
     return user
 
 

@@ -1,10 +1,10 @@
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import math
 import threading
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,19 +18,28 @@ from app.core.security import (
     verify_password,
 )
 from app.db.session import get_db
-from app.models.email import EmailDeliveryStatus, EmailVerificationToken
+from app.models.email import (
+    EmailDeliveryStatus,
+    EmailVerificationToken,
+    PasswordResetToken,
+)
 from app.models.user import User, UserRole
 from app.schemas.auth import (
     ChangePasswordRequest,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
     LoginRequest,
     RegisterRequest,
     ResendVerificationResponse,
+    ResetPasswordRequest,
+    ResetPasswordResponse,
     UserPublic,
     VerifyEmailRequest,
     VerifyEmailResponse,
 )
 from app.services import email_service
 from app.services.email import EmailProvider, get_email_provider_dep
+from app.services.password_reset import revoke_password_reset_tokens
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -39,6 +48,16 @@ RESEND_MAX_PER_USER = 3
 RESEND_MAX_PER_IP = 6
 
 VERIFY_MAX_PER_IP = 30
+
+PASSWORD_RESET_WINDOW_SECONDS = 900.0  # 15 minutos
+FORGOT_PASSWORD_MAX_PER_IP = 6
+RESET_PASSWORD_MAX_PER_IP = 30
+PASSWORD_RESET_EMAIL_THROTTLE_SECONDS = 60.0
+
+FORGOT_PASSWORD_GENERIC_DETAIL = (
+    "Se existir uma conta com este e-mail, enviaremos as instruções de redefinição."
+)
+
 _rate_lock = threading.Lock()
 _hits: dict[tuple[str, str], deque[float]] = {}
 _next_cleanup = 0.0
@@ -49,14 +68,20 @@ def clear_verification_rate_limits() -> None:
         _hits.clear()
 
 
-def _check_rate_limit(*limits: tuple[str, str, int]) -> None:
+def _check_rate_limit(
+    *limits: tuple[str, str, int],
+    code: str = "verification_email_rate_limited",
+    message: str = "Too many verification requests. Please try again later.",
+    window_seconds: float = RESEND_WINDOW_SECONDS,
+) -> None:
     global _next_cleanup
     with _rate_lock:
         now = time.monotonic()
-        cutoff = now - RESEND_WINDOW_SECONDS
+        cutoff = now - window_seconds
+        cleanup_cutoff = now - max(RESEND_WINDOW_SECONDS, PASSWORD_RESET_WINDOW_SECONDS, window_seconds)
         if now >= _next_cleanup:
             for key, bucket in list(_hits.items()):
-                if not bucket or bucket[-1] <= cutoff:
+                if not bucket or bucket[-1] <= cleanup_cutoff:
                     del _hits[key]
             _next_cleanup = now + 60
 
@@ -73,8 +98,8 @@ def _check_rate_limit(*limits: tuple[str, str, int]) -> None:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail={
-                    "code": "verification_email_rate_limited",
-                    "message": "Too many verification requests. Please try again later.",
+                    "code": code,
+                    "message": message,
                 },
                 headers={"Retry-After": str(max(1, math.ceil(max(waits))))},
             )
@@ -328,6 +353,7 @@ def change_password(
             },
         )
 
+    now = datetime.now(UTC)
     new_token_version = db.scalar(
         update(User)
         .where(
@@ -338,7 +364,8 @@ def change_password(
         .values(
             password_hash=hash_password(payload.new_password),
             token_version=User.token_version + 1,
-            updated_at=datetime.now(UTC),
+            password_changed_at=now,
+            updated_at=now,
         )
         .returning(User.token_version)
     )
@@ -349,6 +376,7 @@ def change_password(
             detail="Invalid or revoked authentication token",
         )
 
+    revoke_password_reset_tokens(db, user_id=user_id, now=now)
     db.commit()
 
     token = create_access_token(
@@ -358,3 +386,117 @@ def change_password(
     )
     set_auth_cookie(response, token)
     return public_user
+
+
+@router.post("/forgot-password", response_model=ForgotPasswordResponse)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    email_provider: EmailProvider = Depends(get_email_provider_dep),
+) -> ForgotPasswordResponse:
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    _check_rate_limit(
+        ("forgot-password-ip", client_ip, FORGOT_PASSWORD_MAX_PER_IP),
+        code="password_reset_rate_limited",
+        message="Too many password reset requests. Please try again later.",
+        window_seconds=PASSWORD_RESET_WINDOW_SECONDS,
+    )
+
+    normalized_email = payload.email.strip().lower()
+    user = db.scalar(
+        select(User)
+        .where(func.lower(func.btrim(User.email)) == normalized_email)
+        .with_for_update()
+    )
+    if user is None or not user.is_active:
+        db.rollback()
+        return ForgotPasswordResponse(detail=FORGOT_PASSWORD_GENERIC_DETAIL)
+
+    now = datetime.now(UTC)
+    if PASSWORD_RESET_EMAIL_THROTTLE_SECONDS > 0:
+        throttle_cutoff = now - timedelta(seconds=PASSWORD_RESET_EMAIL_THROTTLE_SECONDS)
+        recent_token_id = db.scalar(
+            select(PasswordResetToken.id)
+            .where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.used_at.is_(None),
+                PasswordResetToken.created_at >= throttle_cutoff,
+            )
+            .limit(1)
+        )
+        if recent_token_id is not None:
+            db.rollback()
+            return ForgotPasswordResponse(detail=FORGOT_PASSWORD_GENERIC_DETAIL)
+
+    email_job, _token = email_service.create_password_reset_token_and_enqueue(
+        db,
+        user=user,
+        provider_name=email_provider.provider_name,
+    )
+    db.commit()
+
+    background_tasks.add_task(email_service.dispatch_email_job, email_job, provider=email_provider)
+    return ForgotPasswordResponse(detail=FORGOT_PASSWORD_GENERIC_DETAIL)
+
+
+@router.post("/reset-password", response_model=ResetPasswordResponse)
+def reset_password(
+    payload: ResetPasswordRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> ResetPasswordResponse:
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    _check_rate_limit(
+        ("reset-password-ip", client_ip, RESET_PASSWORD_MAX_PER_IP),
+        code="password_reset_rate_limited",
+        message="Too many password reset requests. Please try again later.",
+        window_seconds=PASSWORD_RESET_WINDOW_SECONDS,
+    )
+
+    token_hash = email_service.hash_verification_token(payload.token.strip())
+    # Lock na ordem User -> PasswordResetToken
+    user = db.scalar(
+        select(User)
+        .join(PasswordResetToken, PasswordResetToken.user_id == User.id)
+        .where(PasswordResetToken.token_hash == token_hash)
+        .with_for_update(of=User)
+        .execution_options(populate_existing=True)
+    )
+    token_record = None
+    if user and user.is_active:
+        token_record = db.scalar(
+            select(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == user.id,
+                PasswordResetToken.token_hash == token_hash,
+                PasswordResetToken.used_at.is_(None),
+            )
+            .with_for_update()
+        )
+    now = datetime.now(UTC)
+    if user is None or token_record is None or token_record.expires_at <= now:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "code": "invalid_or_expired_reset_token",
+                "message": "Invalid or expired password reset token",
+            },
+        )
+
+    user.password_hash = hash_password(payload.new_password)
+    user.password_changed_at = now
+    user.token_version = user.token_version + 1
+    user.updated_at = now
+    if user.email_verified_at is None:
+        user.email_verified_at = now
+    revoke_password_reset_tokens(db, user_id=user.id, now=now)
+    db.commit()
+    clear_auth_cookie(response)
+    return ResetPasswordResponse(
+        reset=True,
+        detail="Senha redefinida com sucesso.",
+    )
